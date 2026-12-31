@@ -1,0 +1,11 @@
+[package]
+name = "bilby-defender"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Adaptive brute-force, DoS, bandwidth throttling, and FTP-bounce defense engine for bilby-ftpd"
+
+[dependencies]
+bilby-net = { workspace = true, features = ["cidr", "ssrf", "ratelimit"] }
+serde = { workspace = true }

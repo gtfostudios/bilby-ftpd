@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bilby-sec",
+    "crates/bilby-net",
+    "crates/bilby-math",
+    "crates/bilby-core",
+    "crates/bilby-vfs",
+    "crates/bilby-defender",
+    "crates/bilby-sftp",
+    "crates/bilby-ftp",
+    "crates/bilby-api",
+    "crates/bilby-ftpd",
+]
+default-members = ["crates/bilby-ftpd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gtfostudios/bilby-ftpd"
+rust-version = "1.88"
+
+[workspace.dependencies]
+bilby-sec = { path = "crates/bilby-sec", default-features = false }
+bilby-net = { path = "crates/bilby-net", default-features = false }
+bilby-math = { path = "crates/bilby-math", default-features = false }
+cap-std = "3"
+rand = "0.10"
+russh = { version = "0.67", features = ["kex-sntrup"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+toml = "0.8"
+bilby-core = { path = "crates/bilby-core" }
+bilby-vfs = { path = "crates/bilby-vfs" }
+bilby-defender = { path = "crates/bilby-defender" }
+bilby-sftp = { path = "crates/bilby-sftp" }
+bilby-ftp = { path = "crates/bilby-ftp" }
+bilby-api = { path = "crates/bilby-api" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

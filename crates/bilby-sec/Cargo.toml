@@ -1,0 +1,33 @@
+[package]
+name = "bilby-sec"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Public-safe, #![forbid(unsafe_code)] defensive security primitives for bilby-ftpd: constant-time equality, MD5/SHA/HMAC hashing, password auth, Argon2id, OS-entropy tokens, path confinement, and atomic file swaps"
+
+[lib]
+name = "bilby_sec"
+crate-type = ["rlib"]
+
+[features]
+default = ["ct", "path", "fs"]
+ct = ["dep:subtle"]
+path = []
+fs = []
+hash = ["dep:md-5", "dep:sha1", "dep:sha2"]
+auth = ["ct", "hash", "dep:base64"]
+argon2 = ["auth", "token", "dep:argon2"]
+token = ["dep:base64"]
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"], optional = true }
+base64 = { version = "0.22", optional = true }
+md-5 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

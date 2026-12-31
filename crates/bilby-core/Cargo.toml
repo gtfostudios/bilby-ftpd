@@ -1,0 +1,15 @@
+[package]
+name = "bilby-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core configuration, user/ACL/quota models, auth, and telemetry primitives for bilby-ftpd"
+
+[dependencies]
+bilby-math = { workspace = true, features = ["stats", "matchers"] }
+bilby-net = { workspace = true, features = ["cidr"] }
+bilby-sec = { workspace = true, features = ["ct", "hash", "auth", "argon2", "fs", "token"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }

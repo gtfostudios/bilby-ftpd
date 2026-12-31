@@ -1,0 +1,343 @@
+//! Async SSH2 SFTP server powered by `russh`, wiring `bilby-core::auth`, `bilby-defender`,
+//! `bilby-vfs`, and our clean-room `SftpSession` directly over `channel.into_stream()`.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bilby_core::acl::Permissions;
+use bilby_core::auth::{verify_password, verify_public_key};
+use bilby_core::config::{ServerConfig, UserConfig};
+use bilby_core::store::UserDirectory;
+use bilby_defender::Defender;
+use bilby_vfs::{QuotaTracker, VirtualFs, VirtualMount};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
+use russh::{cipher, kex, Channel, ChannelId, Preferred};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+use crate::session::SftpSession;
+use crate::wire::{
+    decode_request_frame, encode_response_into, SftpResponse, StatusCode, MAX_PACKET_LEN,
+};
+
+/// Shared runtime state for the SFTP server.
+#[derive(Clone)]
+pub struct SftpServerState {
+    pub config: Arc<ServerConfig>,
+    pub users: Arc<UserDirectory>,
+    pub defender: Arc<Defender>,
+}
+
+impl SftpServerState {
+    #[must_use]
+    pub fn new(
+        config: Arc<ServerConfig>,
+        users: Arc<UserDirectory>,
+        defender: Arc<Defender>,
+    ) -> Self {
+        Self {
+            config,
+            users,
+            defender,
+        }
+    }
+
+    fn find_user(&self, username: &str) -> Option<UserConfig> {
+        self.users.get_user(username)
+    }
+
+    fn build_vfs(&self, user: &UserConfig) -> io::Result<VirtualFs> {
+        let base_perms = Permissions::from_tokens(user.permissions.iter().map(String::as_str));
+        let mut mounts = Vec::with_capacity(user.virtual_folders.len());
+        for vf in &user.virtual_folders {
+            let perms = Permissions::from_tokens(vf.permissions.iter().map(String::as_str));
+            mounts.push(VirtualMount::new(
+                &vf.virtual_path,
+                &vf.physical_path,
+                perms,
+            )?);
+        }
+        let quota = QuotaTracker::new(user.quota.clone(), 0, 0);
+        VirtualFs::new(&user.home_dir, base_perms, mounts, vec![], quota)
+    }
+}
+
+/// Top-level `russh::server::Server` factory.
+#[derive(Clone)]
+pub struct BilbySftpServer {
+    state: SftpServerState,
+}
+
+impl BilbySftpServer {
+    #[must_use]
+    pub fn new(state: SftpServerState) -> Self {
+        Self { state }
+    }
+
+    /// Build a hardened `russh::server::Config` with Ed25519 host key (loaded from disk if
+    /// present, otherwise generated ephemerally for testing).
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if an existing host key fails to load or key generation fails.
+    pub fn build_ssh_config(&self) -> io::Result<Arc<russh::server::Config>> {
+        let key_path = &self.state.config.sftp.host_key_path;
+        let host_key = if key_path.exists() {
+            PrivateKey::read_openssh_file(key_path).map_err(io::Error::other)?
+        } else {
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).map_err(io::Error::other)?
+        };
+
+        let mut cfg = russh::server::Config::default();
+        cfg.auth_rejection_time = Duration::from_secs(2);
+        cfg.auth_rejection_time_initial = Some(Duration::from_millis(250));
+        cfg.inactivity_timeout = Some(Duration::from_secs(
+            self.state.config.sftp.idle_timeout_secs.max(30),
+        ));
+        // Prioritize hybrid post-quantum KEX (mlkem768x25519-sha256 for OpenSSH 10+,
+        // sntrup761x25519-sha512@openssh.com for OpenSSH 9.x) + Terrapin strict-KEX
+        // (CVE-2023-48795) + hardware-accelerated AES-GCM (ARMv8 AES-CE / x86 AES-NI).
+        cfg.preferred = Preferred {
+            kex: Cow::Borrowed(&[
+                kex::MLKEM768X25519_SHA256,
+                kex::SNTRUP761X25519_SHA512_OPENSSH,
+                kex::CURVE25519,
+                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+            ]),
+            cipher: Cow::Borrowed(&[
+                cipher::AES_256_GCM,
+                cipher::AES_128_GCM,
+                cipher::CHACHA20_POLY1305,
+            ]),
+            ..Preferred::default()
+        };
+        // 4 MiB SSH2 channel window (sweet spot for BOTH OpenSSH sftp and 64-deep x 255 KiB
+        // wcp --sftp pipelines without triggering OpenSSH >= 8.9 window-adjust stalls).
+        cfg.window_size = 4 * 1024 * 1024;
+        cfg.maximum_packet_size = 32_768;
+        cfg.nodelay = true;
+        cfg.keys = vec![host_key];
+        Ok(Arc::new(cfg))
+    }
+
+    /// Run the SFTP server on an already-bound `TcpListener` (useful for both production and
+    /// ephemeral-port integration tests).
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if SSH configuration or listener execution fails.
+    pub async fn run_on_socket(mut self, listener: TcpListener) -> io::Result<()> {
+        let ssh_cfg = self.build_ssh_config()?;
+        self.run_on_socket_with_config(ssh_cfg, &listener).await
+    }
+
+    async fn run_on_socket_with_config(
+        &mut self,
+        config: Arc<russh::server::Config>,
+        listener: &TcpListener,
+    ) -> io::Result<()> {
+        self.run_on_socket_inner(config, listener).await
+    }
+
+    async fn run_on_socket_inner(
+        &mut self,
+        config: Arc<russh::server::Config>,
+        listener: &TcpListener,
+    ) -> io::Result<()> {
+        russh::server::Server::run_on_socket(self, config, listener).await
+    }
+}
+
+impl russh::server::Server for BilbySftpServer {
+    type Handler = SshConnectionHandler;
+
+    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+        SshConnectionHandler {
+            state: self.state.clone(),
+            peer_ip: peer_addr
+                .map(|a| a.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            authed_user: None,
+            channels: HashMap::new(),
+        }
+    }
+}
+
+/// Per-connection SSH2 handler gating auth via `Defender` + `bilby-core::auth` and serving only
+/// the `"sftp"` subsystem (no shell/exec surface!).
+pub struct SshConnectionHandler {
+    state: SftpServerState,
+    peer_ip: IpAddr,
+    authed_user: Option<UserConfig>,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+impl russh::server::Handler for SshConnectionHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, username: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.state.defender.is_banned(self.peer_ip) {
+            return Ok(Auth::reject());
+        }
+        if let Some(user) = self.state.find_user(username) {
+            if verify_password(&user, self.peer_ip, password).is_ok() {
+                self.authed_user = Some(user);
+                return Ok(Auth::Accept);
+            }
+        }
+        self.state.defender.record_violation(self.peer_ip, 1);
+        Ok(Auth::reject())
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        username: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if self.state.defender.is_banned(self.peer_ip) {
+            return Ok(Auth::reject());
+        }
+        if let Some(user) = self.state.find_user(username) {
+            if let Ok(openssh_blob) = key.public_key.to_openssh() {
+                if verify_public_key(&user, self.peer_ip, &openssh_blob).is_ok() {
+                    self.authed_user = Some(user);
+                    return Ok(Auth::Accept);
+                }
+            }
+        }
+        self.state.defender.record_violation(self.peer_ip, 1);
+        Ok(Auth::reject())
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        }
+        let Some(user) = self.authed_user.clone() else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+        let Some(channel) = self.channels.remove(&channel_id) else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+        let Ok(vfs) = self.state.build_vfs(&user) else {
+            session.channel_failure(channel_id)?;
+            return Ok(());
+        };
+
+        session.channel_success(channel_id)?;
+        let stream = channel.into_stream();
+        tokio::spawn(async move {
+            let mut sftp = SftpSession::new(vfs);
+            let _ = serve_sftp_stream(stream, &mut sftp).await;
+        });
+        Ok(())
+    }
+}
+
+/// Decoupled pipelined SFTP v3 stream loop: splits `stream` into independent reader and
+/// bounded-channel writer tasks with amortized batch flushing (flushes once per queued burst
+/// instead of stalling on every packet). Strictly enforces `MAX_PACKET_LEN`.
+///
+/// # Errors
+/// Returns an `io::Error` on unexpected I/O failure (clean EOF returns `Ok(())`).
+pub async fn serve_sftp_stream<S>(stream: S, session: &mut SftpSession) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+
+    // Writer task: drains all immediately available replies before issuing a single flush().
+    let writer_task = tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            writer.write_all(&first).await?;
+            while let Ok(next) = rx.try_recv() {
+                writer.write_all(&next).await?;
+            }
+            writer.flush().await?;
+        }
+        Ok::<(), io::Error>(())
+    });
+
+    // Reader/dispatch loop: reuses `in_frame` across the session; encodes replies into `tx`.
+    let mut len_buf = [0u8; 4];
+    let mut in_frame = Vec::with_capacity(64 * 1024);
+
+    let read_res: io::Result<()> = loop {
+        match reader.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
+            Err(e) => break Err(e),
+        }
+
+        let payload_len = u32::from_be_bytes(len_buf) as usize;
+        if payload_len == 0 || payload_len > MAX_PACKET_LEN {
+            break Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SFTP frame length out of bounds",
+            ));
+        }
+
+        in_frame.resize(4 + payload_len, 0);
+        in_frame[..4].copy_from_slice(&len_buf);
+        if let Err(e) = reader.read_exact(&mut in_frame[4..]).await {
+            break Err(e);
+        }
+
+        let resp = match decode_request_frame(&in_frame) {
+            Ok(req) => session.handle_request(req),
+            Err(_) => SftpResponse::Status {
+                id: 0,
+                code: StatusCode::BadMessage,
+                message: "malformed SFTP request".to_owned(),
+            },
+        };
+
+        let mut out_frame = Vec::with_capacity(64);
+        encode_response_into(&resp, &mut out_frame);
+        if tx.send(out_frame).await.is_err() {
+            break Ok(());
+        }
+    };
+
+    drop(tx);
+    let write_res = writer_task
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    read_res?;
+    write_res
+}

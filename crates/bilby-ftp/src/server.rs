@@ -1,0 +1,478 @@
+//! Async Tokio FTPS server over `tokio-rustls` (TLS 1.3 + Explicit/Implicit FTPS).
+//! Enforces strict passive-mode peer-IP equality (blocks `PASV` data-channel hijacking)
+//! and atomic uploads on `STOR`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bilby_core::acl::Permissions;
+use bilby_core::config::ServerConfig;
+use bilby_core::store::UserDirectory;
+use bilby_defender::Defender;
+use bilby_net::cidr::normalize_ip;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+    BufReader as AsyncBufReader,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+use crate::protocol::{
+    format_epsv_reply, format_mlsx_entry, format_pasv_reply, parse_command_line, FtpReply,
+    MAX_CONTROL_LINE_LEN,
+};
+use crate::session::{DataProtection, DataTransferOp, FtpControlSession, SessionAction};
+
+/// Load a `rustls::ServerConfig` from PEM certificate chain + private key files.
+///
+/// # Errors
+/// Returns an `io::Error` if the PEM files cannot be read or contain invalid TLS material.
+pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> io::Result<TlsAcceptor> {
+    let cert_file = File::open(cert_path)?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader).collect::<Result<_, _>>()?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no certificates found in TLS cert file",
+        ));
+    }
+
+    let key_file = File::open(key_path)?;
+    let mut key_reader = BufReader::new(key_file);
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key found"))?;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(io::Error::other)?;
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Async FTPS server accepting Explicit (`AUTH TLS`) or Implicit TLS connections.
+#[derive(Clone)]
+pub struct BilbyFtpsServer {
+    config: Arc<ServerConfig>,
+    users: Arc<UserDirectory>,
+    defender: Arc<Defender>,
+    tls: Option<TlsAcceptor>,
+    implicit_tls: bool,
+}
+
+impl BilbyFtpsServer {
+    #[must_use]
+    pub fn new(
+        config: Arc<ServerConfig>,
+        users: Arc<UserDirectory>,
+        defender: Arc<Defender>,
+        tls: Option<TlsAcceptor>,
+        implicit_tls: bool,
+    ) -> Self {
+        Self {
+            config,
+            users,
+            defender,
+            tls,
+            implicit_tls,
+        }
+    }
+
+    /// Run the accept loop on an already-bound `TcpListener`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if accepting connections fails fatally.
+    pub async fn run_on_socket(self, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let server = self.clone();
+            tokio::spawn(async move {
+                let _ = server.handle_connection(stream, peer.ip()).await;
+            });
+        }
+    }
+
+    async fn handle_connection(self, stream: TcpStream, peer_ip: IpAddr) -> io::Result<()> {
+        if self.defender.is_banned(peer_ip) {
+            return Ok(());
+        }
+        let local_ip = stream
+            .local_addr()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        if self.implicit_tls {
+            let Some(ref acceptor) = self.tls else {
+                return Ok(());
+            };
+            let tls_stream = acceptor.accept(stream).await?;
+            let session =
+                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, true);
+            run_control_loop(tls_stream, session, self.tls, local_ip).await
+        } else {
+            let session =
+                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, false);
+            run_plain_or_upgrade_loop(stream, session, self.tls, local_ip).await
+        }
+    }
+}
+
+async fn run_plain_or_upgrade_loop(
+    mut stream: TcpStream,
+    mut session: FtpControlSession,
+    tls: Option<TlsAcceptor>,
+    local_ip: IpAddr,
+) -> io::Result<()> {
+    write_reply(&mut stream, &FtpReply::single(220, "bilby-ftpd ready.")).await?;
+    let mut reader = AsyncBufReader::new(stream);
+    let mut pending_pasv: Option<TcpListener> = None;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_CONTROL_LINE_LEN {
+            write_reply(reader.get_mut(), &FtpReply::single(500, "Line too long.")).await?;
+            return Ok(());
+        }
+
+        let action = match parse_command_line(&line) {
+            Ok(cmd) => session.handle_command(cmd),
+            Err(_) => SessionAction::Reply(FtpReply::single(500, "Syntax error.")),
+        };
+
+        match action {
+            SessionAction::Reply(reply) => write_reply(reader.get_mut(), &reply).await?,
+            SessionAction::Close(reply) => {
+                write_reply(reader.get_mut(), &reply).await?;
+                return Ok(());
+            }
+            SessionAction::UpgradeTls(reply) => {
+                let Some(ref acceptor) = tls else {
+                    write_reply(
+                        reader.get_mut(),
+                        &FtpReply::single(431, "TLS not configured."),
+                    )
+                    .await?;
+                    continue;
+                };
+                write_reply(reader.get_mut(), &reply).await?;
+                let tcp = reader.into_inner();
+                let tls_stream = acceptor.accept(tcp).await?;
+                session.mark_tls_active();
+                return run_control_loop(tls_stream, session, tls, local_ip).await;
+            }
+            SessionAction::OpenPassive { extended } => {
+                let (listener, port) = bind_passive_listener(local_ip).await?;
+                pending_pasv = Some(listener);
+                let reply = if extended {
+                    format_epsv_reply(port)
+                } else {
+                    match local_ip {
+                        IpAddr::V4(v4) => format_pasv_reply(v4, port),
+                        IpAddr::V6(_) => format_epsv_reply(port),
+                    }
+                };
+                write_reply(reader.get_mut(), &reply).await?;
+            }
+            SessionAction::DataTransfer(op) => {
+                execute_data_transfer(reader.get_mut(), &mut session, &mut pending_pasv, &tls, op)
+                    .await?;
+            }
+        }
+    }
+}
+
+async fn run_control_loop<S>(
+    mut stream: S,
+    mut session: FtpControlSession,
+    tls: Option<TlsAcceptor>,
+    local_ip: IpAddr,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if session.is_tls_active() {
+        // Only send greeting on implicit TLS; Explicit AUTH TLS already sent 220 + 234.
+    }
+    let mut reader = AsyncBufReader::new(&mut stream);
+    let mut pending_pasv: Option<TcpListener> = None;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_CONTROL_LINE_LEN {
+            write_reply(reader.get_mut(), &FtpReply::single(500, "Line too long.")).await?;
+            return Ok(());
+        }
+
+        let action = match parse_command_line(&line) {
+            Ok(cmd) => session.handle_command(cmd),
+            Err(_) => SessionAction::Reply(FtpReply::single(500, "Syntax error.")),
+        };
+
+        match action {
+            SessionAction::Reply(reply) => write_reply(reader.get_mut(), &reply).await?,
+            SessionAction::Close(reply) => {
+                write_reply(reader.get_mut(), &reply).await?;
+                return Ok(());
+            }
+            SessionAction::UpgradeTls(_) => {
+                write_reply(
+                    reader.get_mut(),
+                    &FtpReply::single(503, "TLS already active."),
+                )
+                .await?;
+            }
+            SessionAction::OpenPassive { extended } => {
+                let (listener, port) = bind_passive_listener(local_ip).await?;
+                pending_pasv = Some(listener);
+                let reply = if extended {
+                    format_epsv_reply(port)
+                } else {
+                    match local_ip {
+                        IpAddr::V4(v4) => format_pasv_reply(v4, port),
+                        IpAddr::V6(_) => format_epsv_reply(port),
+                    }
+                };
+                write_reply(reader.get_mut(), &reply).await?;
+            }
+            SessionAction::DataTransfer(op) => {
+                execute_data_transfer(reader.get_mut(), &mut session, &mut pending_pasv, &tls, op)
+                    .await?;
+            }
+        }
+    }
+}
+
+async fn bind_passive_listener(local_ip: IpAddr) -> io::Result<(TcpListener, u16)> {
+    let std_listener = bilby_net::tune::bind_tuned_listener(
+        std::net::SocketAddr::new(local_ip, 0),
+        4 * 1024 * 1024,
+        128,
+    )?;
+    std_listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(std_listener)?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+async fn execute_data_transfer<W: AsyncWrite + Unpin>(
+    ctrl: &mut W,
+    session: &mut FtpControlSession,
+    pending_pasv: &mut Option<TcpListener>,
+    tls: &Option<TlsAcceptor>,
+    op: DataTransferOp,
+) -> io::Result<()> {
+    let Some(listener) = pending_pasv.take() else {
+        return write_reply(ctrl, &FtpReply::single(425, "Use PASV or EPSV first.")).await;
+    };
+
+    write_reply(ctrl, &FtpReply::single(150, "Opening data connection.")).await?;
+
+    let accept_res = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
+    let (data_tcp, data_peer) = match accept_res {
+        Ok(Ok(pair)) => pair,
+        _ => return write_reply(ctrl, &FtpReply::single(425, "Data connection timed out.")).await,
+    };
+
+    // Security invariant: data peer IP MUST match control peer IP (blocks PASV hijacking).
+    if normalize_ip(data_peer.ip()) != normalize_ip(session.peer_ip()) {
+        return write_reply(
+            ctrl,
+            &FtpReply::single(425, "Data connection peer mismatch."),
+        )
+        .await;
+    }
+
+    let result = if session.data_protection() == DataProtection::Private {
+        let Some(ref acceptor) = tls else {
+            return write_reply(
+                ctrl,
+                &FtpReply::single(425, "TLS unavailable for data channel."),
+            )
+            .await;
+        };
+        match acceptor.accept(data_tcp).await {
+            Ok(mut tls_data) => run_data_op(&mut tls_data, session, op).await,
+            Err(_) => Err(io::Error::other("TLS handshake failed on data channel")),
+        }
+    } else {
+        let mut plain_data = data_tcp;
+        run_data_op(&mut plain_data, session, op).await
+    };
+
+    match result {
+        Ok(()) => write_reply(ctrl, &FtpReply::single(226, "Transfer complete.")).await,
+        Err(e) => write_reply(ctrl, &FtpReply::single(550, e.to_string())).await,
+    }
+}
+
+async fn run_data_op<S: AsyncRead + AsyncWrite + Unpin>(
+    data: &mut S,
+    session: &mut FtpControlSession,
+    op: DataTransferOp,
+) -> io::Result<()> {
+    match op {
+        DataTransferOp::List {
+            virtual_path,
+            mlsd,
+            names_only,
+        } => {
+            let vfs = session
+                .vfs()
+                .ok_or_else(|| io::Error::other("not logged in"))?;
+            let phys = vfs
+                .resolve_existing(&virtual_path, Permissions::LIST)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "permission denied")
+                })?;
+            let mut entries: BTreeMap<String, fs::Metadata> = BTreeMap::new();
+            for item in fs::read_dir(&phys)?.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".bilby-stage.") {
+                    continue;
+                }
+                if let Ok(meta) = item.metadata() {
+                    entries.insert(name, meta);
+                }
+            }
+            for (mount_name, mount_root) in vfs.virtual_mount_children(&virtual_path) {
+                if let Ok(meta) = fs::metadata(&mount_root) {
+                    entries.insert(mount_name, meta);
+                }
+            }
+            for (name, meta) in entries {
+                let line = if mlsd {
+                    format!("{}\r\n", format_mlsx_entry(&name, &meta))
+                } else if names_only {
+                    format!("{name}\r\n")
+                } else {
+                    let kind = if meta.is_dir() { 'd' } else { '-' };
+                    format!(
+                        "{kind}rwxr-xr-x 1 bilby bilby {:>10} Jan  1 00:00 {name}\r\n",
+                        meta.len()
+                    )
+                };
+                data.write_all(line.as_bytes()).await?;
+            }
+            data.shutdown().await?;
+            Ok(())
+        }
+        DataTransferOp::Retr {
+            virtual_path,
+            offset,
+        } => {
+            let vfs = session
+                .vfs()
+                .ok_or_else(|| io::Error::other("not logged in"))?;
+            let phys = vfs
+                .resolve_existing(&virtual_path, Permissions::READ)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, "permission denied")
+                })?;
+            let mut file = File::open(phys)?;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                data.write_all(&buf[..n]).await?;
+            }
+            data.shutdown().await?;
+            Ok(())
+        }
+        DataTransferOp::Stor { virtual_path } => {
+            // Stream in fixed 64 KiB chunks into a hidden sibling temp file -> fsync -> atomic
+            // rename so multi-GB FTPS uploads use constant ~64 KiB RAM (never buffered in memory).
+            let (final_path, eff_perms) = {
+                let vfs = session
+                    .vfs()
+                    .ok_or_else(|| io::Error::other("not logged in"))?;
+                vfs.resolve_target(&virtual_path, Permissions::WRITE)
+                    .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "upload denied"))?
+            };
+            let existed = final_path.exists();
+            if existed && !eff_perms.contains(Permissions::OVERWRITE) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "overwrite denied",
+                ));
+            }
+            let parent = final_path
+                .parent()
+                .ok_or_else(|| io::Error::other("invalid target parent"))?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let temp_path = parent.join(format!(".bilby-stage.ftp.{}.{nanos}", std::process::id()));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)?;
+            let mut writer = BufWriter::with_capacity(128 * 1024, file);
+            let mut buf = [0u8; 64 * 1024];
+            let mut total_bytes = 0u64;
+
+            let stream_res: io::Result<()> = async {
+                loop {
+                    let n = data.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    if let Some(vfs) = session.vfs() {
+                        vfs.quota
+                            .check_add(total_bytes, u64::from(!existed))
+                            .map_err(|_| io::Error::other("quota exceeded"))?;
+                    }
+                    writer.write_all(&buf[..n])?;
+                }
+                writer.flush()?;
+                writer.get_ref().sync_all()?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = stream_res {
+                let _ = fs::remove_file(&temp_path);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&temp_path, &final_path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(e);
+            }
+            if let Some(vfs) = session.vfs_mut() {
+                vfs.quota.record_add(total_bytes, u64::from(!existed));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn write_reply<W: AsyncWrite + Unpin>(w: &mut W, reply: &FtpReply) -> io::Result<()> {
+    w.write_all(reply.to_wire().as_bytes()).await?;
+    w.flush().await
+}

@@ -1,0 +1,18 @@
+[package]
+name = "bilby-sftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clean-room SFTP v3 (+ OpenSSH extensions) wire codec, session engine, and async SSH2 server for bilby-ftpd"
+
+[dependencies]
+bilby-core = { workspace = true }
+bilby-defender = { workspace = true }
+bilby-vfs = { workspace = true }
+rand = { workspace = true }
+russh = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,15 @@
+[package]
+name = "bilby-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Optional SFTPGo-compatible /api/v2 admin REST API and Prometheus /metrics for bilby-ftpd"
+
+[dependencies]
+bilby-core = { workspace = true }
+bilby-defender = { workspace = true }
+bilby-sec = { workspace = true, features = ["ct", "hash", "token"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

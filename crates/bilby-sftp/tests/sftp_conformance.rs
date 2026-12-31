@@ -1,0 +1,326 @@
+//! Zero-internet SFTP v3 (`draft-ietf-secsh-filexfer-02`) conformance & adversarial test suite.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+
+use bilby_core::acl::Permissions;
+use bilby_core::config::QuotaConfig;
+use bilby_sftp::session::SftpSession;
+use bilby_sftp::wire::{
+    decode_request_frame, encode_response_frame, write_bytes, write_string, write_u32, write_u64,
+    FileAttrs, PacketReader, SftpRequest, SftpResponse, StatusCode, WireError, MAX_OPEN_HANDLES,
+    MAX_PACKET_LEN, SFTP_PROTOCOL_VERSION, SSH_FXF_CREAT, SSH_FXF_READ, SSH_FXF_TRUNC,
+    SSH_FXF_WRITE, SSH_FXP_INIT,
+};
+use bilby_vfs::{QuotaTracker, VirtualFs, VirtualMount};
+
+fn build_session(home: &std::path::Path, shared: &std::path::Path, max_bytes: u64) -> SftpSession {
+    let mount = VirtualMount::new("/shared", shared, Permissions::READ_ONLY).unwrap();
+    let quota = QuotaTracker::new(
+        QuotaConfig {
+            max_bytes,
+            max_files: 0,
+            ..Default::default()
+        },
+        0,
+        0,
+    );
+    let vfs = VirtualFs::new(home, Permissions::ALL, vec![mount], vec![], quota).unwrap();
+    SftpSession::new(vfs)
+}
+
+#[test]
+fn wire_rejects_oversized_and_truncated_frames() {
+    // Oversized length prefix (> 256 KiB)
+    let mut huge = Vec::new();
+    write_u32(&mut huge, (MAX_PACKET_LEN + 1) as u32);
+    assert!(matches!(
+        decode_request_frame(&huge),
+        Err(WireError::PacketTooLarge(_))
+    ));
+
+    // Truncated INIT frame
+    let mut trunc = Vec::new();
+    write_u32(&mut trunc, 5);
+    trunc.push(SSH_FXP_INIT);
+    trunc.extend_from_slice(&[0, 0]);
+    assert_eq!(decode_request_frame(&trunc), Err(WireError::Truncated));
+
+    // Valid INIT frame round-trip
+    let mut valid = Vec::new();
+    write_u32(&mut valid, 5);
+    valid.push(SSH_FXP_INIT);
+    write_u32(&mut valid, 3);
+    assert_eq!(
+        decode_request_frame(&valid).unwrap(),
+        SftpRequest::Init { version: 3 }
+    );
+}
+
+#[test]
+fn full_sftp_v3_lifecycle_and_openssh_extensions() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    fs::write(shared.path().join("guide.txt"), b"hello-bilby").unwrap();
+
+    let mut sess = build_session(home.path(), shared.path(), 1024);
+
+    // 1. INIT -> VERSION 3 with OpenSSH extensions
+    let resp = sess.handle_request(SftpRequest::Init { version: 3 });
+    match &resp {
+        SftpResponse::Version {
+            version,
+            extensions,
+        } => {
+            assert_eq!(*version, SFTP_PROTOCOL_VERSION);
+            assert!(extensions
+                .iter()
+                .any(|(k, _)| k == "posix-rename@openssh.com"));
+            assert!(extensions.iter().any(|(k, _)| k == "limits@openssh.com"));
+            assert!(extensions.iter().any(|(k, _)| k == "fsync@openssh.com"));
+            assert!(extensions.iter().any(|(k, _)| k == "copy-data"));
+        }
+        other => panic!("unexpected INIT response: {other:?}"),
+    }
+    assert!(!encode_response_frame(&resp).is_empty());
+
+    // 2. REALPATH normalizes virtual paths and never leaks physical host directory
+    match sess.handle_request(SftpRequest::RealPath {
+        id: 1,
+        path: "/../../etc/passwd".to_owned(),
+    }) {
+        SftpResponse::Name { entries, .. } => {
+            assert_eq!(entries[0].filename, "/etc/passwd");
+            assert!(!entries[0]
+                .filename
+                .contains(&home.path().display().to_string()));
+        }
+        other => panic!("unexpected REALPATH response: {other:?}"),
+    }
+
+    // 3. OPENDIR("/") injects virtual mount "shared"
+    let dir_handle = match sess.handle_request(SftpRequest::OpenDir {
+        id: 2,
+        path: "/".to_owned(),
+    }) {
+        SftpResponse::Handle { handle, .. } => handle,
+        other => panic!("unexpected OPENDIR response: {other:?}"),
+    };
+    match sess.handle_request(SftpRequest::ReadDir {
+        id: 3,
+        handle: dir_handle.clone(),
+    }) {
+        SftpResponse::Name { entries, .. } => {
+            assert!(entries.iter().any(|e| e.filename == "shared"));
+        }
+        other => panic!("unexpected READDIR response: {other:?}"),
+    }
+    assert!(matches!(
+        sess.handle_request(SftpRequest::ReadDir {
+            id: 4,
+            handle: dir_handle.clone(),
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Eof,
+            ..
+        }
+    ));
+    let _ = sess.handle_request(SftpRequest::Close {
+        id: 5,
+        handle: dir_handle,
+    });
+
+    // 4. Atomic upload: file must NOT appear until CLOSE
+    let wh = match sess.handle_request(SftpRequest::Open {
+        id: 6,
+        filename: "/upload.bin".to_owned(),
+        pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        attrs: FileAttrs::default(),
+    }) {
+        SftpResponse::Handle { handle, .. } => handle,
+        other => panic!("unexpected OPEN write response: {other:?}"),
+    };
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Write {
+            id: 7,
+            handle: wh.clone(),
+            offset: 0,
+            data: b"atomic-payload".to_vec(),
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+    assert!(!home.path().join("upload.bin").exists());
+
+    // fsync@openssh.com succeeds on open write handle
+    let mut fsync_payload = Vec::new();
+    write_bytes(&mut fsync_payload, &wh);
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 8,
+            request: "fsync@openssh.com".to_owned(),
+            payload: fsync_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+
+    // CLOSE commits atomically
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Close { id: 9, handle: wh }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(home.path().join("upload.bin")).unwrap(),
+        b"atomic-payload"
+    );
+
+    // 5. Server-side copy-data from /shared/guide.txt -> /copied.txt
+    let rh = match sess.handle_request(SftpRequest::Open {
+        id: 10,
+        filename: "/shared/guide.txt".to_owned(),
+        pflags: SSH_FXF_READ,
+        attrs: FileAttrs::default(),
+    }) {
+        SftpResponse::Handle { handle, .. } => handle,
+        other => panic!("open read failed: {other:?}"),
+    };
+    let wh2 = match sess.handle_request(SftpRequest::Open {
+        id: 11,
+        filename: "/copied.txt".to_owned(),
+        pflags: SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+        attrs: FileAttrs::default(),
+    }) {
+        SftpResponse::Handle { handle, .. } => handle,
+        other => panic!("open write2 failed: {other:?}"),
+    };
+    let mut copy_payload = Vec::new();
+    write_bytes(&mut copy_payload, &rh);
+    write_u64(&mut copy_payload, 0);
+    write_u64(&mut copy_payload, 0);
+    write_bytes(&mut copy_payload, &wh2);
+    write_u64(&mut copy_payload, 0);
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 12,
+            request: "copy-data".to_owned(),
+            payload: copy_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+    let _ = sess.handle_request(SftpRequest::Close { id: 13, handle: rh });
+    let _ = sess.handle_request(SftpRequest::Close {
+        id: 14,
+        handle: wh2,
+    });
+    assert_eq!(
+        fs::read(home.path().join("copied.txt")).unwrap(),
+        b"hello-bilby"
+    );
+
+    // 6. Standard RENAME refuses overwrite, while posix-rename@openssh.com overwrites atomically
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Rename {
+            id: 15,
+            old_path: "/copied.txt".to_owned(),
+            new_path: "/upload.bin".to_owned(),
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Failure,
+            ..
+        }
+    ));
+    let mut posix_payload = Vec::new();
+    write_string(&mut posix_payload, "/copied.txt");
+    write_string(&mut posix_payload, "/upload.bin");
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 16,
+            request: "posix-rename@openssh.com".to_owned(),
+            payload: posix_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(home.path().join("upload.bin")).unwrap(),
+        b"hello-bilby"
+    );
+
+    // 7. limits@openssh.com returns exact advertised limits
+    match sess.handle_request(SftpRequest::Extended {
+        id: 17,
+        request: "limits@openssh.com".to_owned(),
+        payload: vec![],
+    }) {
+        SftpResponse::ExtendedReply { payload, .. } => {
+            let mut r = PacketReader::new(&payload);
+            assert_eq!(r.read_u64().unwrap(), MAX_PACKET_LEN as u64);
+            assert!(r.read_u64().unwrap() > 0);
+            assert!(r.read_u64().unwrap() > 0);
+            assert_eq!(r.read_u64().unwrap(), MAX_OPEN_HANDLES);
+        }
+        other => panic!("unexpected limits reply: {other:?}"),
+    }
+}
+
+#[test]
+fn adversarial_handle_exhaustion_quota_and_readonly_mount() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    fs::write(shared.path().join("ro.txt"), b"immutable").unwrap();
+
+    let mut sess = build_session(home.path(), shared.path(), 8);
+
+    // Writing to read-only virtual mount must be denied
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Open {
+            id: 1,
+            filename: "/shared/pwn.txt".to_owned(),
+            pflags: SSH_FXF_WRITE | SSH_FXF_CREAT,
+            attrs: FileAttrs::default(),
+        }),
+        SftpResponse::Status {
+            code: StatusCode::PermissionDenied,
+            ..
+        }
+    ));
+
+    // Handle exhaustion DoS cap: opening 65 handles must fail on the 65th
+    for i in 0..MAX_OPEN_HANDLES {
+        let resp = sess.handle_request(SftpRequest::Open {
+            id: (i + 10) as u32,
+            filename: "/shared/ro.txt".to_owned(),
+            pflags: SSH_FXF_READ,
+            attrs: FileAttrs::default(),
+        });
+        assert!(matches!(resp, SftpResponse::Handle { .. }));
+    }
+    assert_eq!(sess.open_handle_count(), MAX_OPEN_HANDLES as usize);
+    let over = sess.handle_request(SftpRequest::Open {
+        id: 999,
+        filename: "/shared/ro.txt".to_owned(),
+        pflags: SSH_FXF_READ,
+        attrs: FileAttrs::default(),
+    });
+    assert!(matches!(
+        over,
+        SftpResponse::Status {
+            code: StatusCode::Failure,
+            ..
+        }
+    ));
+}

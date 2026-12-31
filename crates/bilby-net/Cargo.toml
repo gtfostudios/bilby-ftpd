@@ -1,0 +1,22 @@
+[package]
+name = "bilby-net"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Public-safe, #![forbid(unsafe_code)] networking primitives for bilby-ftpd: IPv4/IPv6 CIDR matching, SSRF bogon classification, bounded GCRA/sliding-window/evasive rate limiters, and kernel-aware TCP/UDP socket tuning"
+
+[lib]
+name = "bilby_net"
+crate-type = ["rlib"]
+
+[features]
+default = ["cidr", "ssrf", "ratelimit"]
+cidr = []
+ssrf = ["cidr"]
+ratelimit = ["cidr"]
+tune = ["dep:socket2"]
+
+[dependencies]
+socket2 = { version = "0.5", features = ["all"], optional = true }
