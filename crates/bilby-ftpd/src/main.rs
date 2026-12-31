@@ -1,8 +1,12 @@
 //! `bilby-ftpd` — Unified clean-room `#![forbid(unsafe_code)]` SFTP + FTPS + Admin API daemon.
 //! Supports `hash-password` (Argon2id PHC), `migrate` (SFTPGo/ProFTPD/Pure-FTPd/OpenSSH/unFTP),
-//! `LoadCredentialEncrypted` (`$CREDENTIALS_DIRECTORY/admin.env`), and Unix `SIGHUP` reload.
+//! `LoadCredentialEncrypted` (`$CREDENTIALS_DIRECTORY/admin.env`), Windows SCM `--service`,
+//! and Unix `SIGHUP` reload.
 
 #![forbid(unsafe_code)]
+
+#[cfg(windows)]
+mod win_service;
 
 use std::env;
 use std::io::{self, Read};
@@ -22,6 +26,22 @@ use bilby_ftp::server::{load_tls_acceptor, BilbyFtpsServer};
 use bilby_sftp::server::{BilbySftpServer, SftpServerState};
 use bilby_sec::fs::atomic_write_file;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+/// Build the lean Tokio multi-thread runtime (2 worker threads by default, 512 KiB stacks).
+/// Shared between console mode and Windows Service mode (`BILBY_WORKER_THREADS` overrides).
+pub(crate) fn build_runtime() -> io::Result<tokio::runtime::Runtime> {
+    let workers = env::var("BILBY_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 16);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .build()
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -54,30 +74,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Lean Tokio runtime: 2 worker threads + 512 KiB stacks cut idle RSS & VmSize dramatically
-    // on both 4-core ARM64 SBCs and 32-thread desktops (override via BILBY_WORKER_THREADS).
-    let workers = env::var("BILBY_WORKER_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 16);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .thread_stack_size(512 * 1024)
-        .enable_all()
-        .build()?;
+    // Windows Service mode: `bilby-ftpd --service [--config <PATH>]`
+    if args.iter().any(|a| a == "--service") {
+        #[cfg(windows)]
+        {
+            let config_path = match parse_config_arg(&args)? {
+                Some(path) => path,
+                None => PathBuf::from(win_service::DEFAULT_CONFIG_PATH),
+            };
+            return win_service::dispatch(config_path);
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("--service is only supported on Windows".into());
+        }
+    }
+
+    let rt = build_runtime()?;
     rt.block_on(async_main(args))
 }
 
-async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let config_path: PathBuf = if let Some(pos) =
-        args.iter().position(|a| a == "--config" || a == "-c")
-    {
-        PathBuf::from(
-            args.get(pos + 1)
-                .ok_or("--config requires a path argument")?,
-        )
+fn parse_config_arg(args: &[String]) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    if let Some(pos) = args.iter().position(|a| a == "--config" || a == "-c") {
+        let raw = args
+            .get(pos + 1)
+            .ok_or("--config requires a path argument")?;
+        Ok(Some(PathBuf::from(raw)))
     } else {
+        Ok(None)
+    }
+}
+
+async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(config_path) = parse_config_arg(&args)? else {
         let cfg = ServerConfig::default();
         println!(
             "bilby-ftpd v{} (sftp={}@{}, ftps={}@{}, plaintext_ftp={}, tls_resumption={}, sftp_v={}, api={}@{})",
@@ -94,6 +123,37 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
         );
         return Ok(());
     };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_console_shutdown().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    run_server(config_path, shutdown_rx).await
+}
+
+async fn wait_for_console_shutdown() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Run the SFTP, FTPS, and Admin API listeners until `shutdown_rx` becomes `true`.
+pub(crate) async fn run_server(
+    config_path: PathBuf,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = ServerConfig::load_from_file(&config_path)?;
     let users = Arc::new(UserDirectory::with_persistence(
@@ -196,7 +256,9 @@ async fn async_main(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
         }));
     }
 
-    tokio::signal::ctrl_c().await?;
+    if !*shutdown_rx.borrow() {
+        let _ = shutdown_rx.changed().await;
+    }
     eprintln!("bilby-ftpd shutting down cleanly");
     for h in handles {
         h.abort();
@@ -213,33 +275,32 @@ fn bind_tuned_tokio_listener(bind_addr: &str) -> io::Result<TcpListener> {
     TcpListener::from_std(std_listener)
 }
 
-/// Load admin API credentials from `$CREDENTIALS_DIRECTORY/admin.env` when provided by systemd,
-/// falling back to process env vars and a CSPRNG runtime token secret if unset.
+/// Load admin API credentials from:
+/// 1) `$CREDENTIALS_DIRECTORY/admin.env` (Linux systemd `LoadCredentialEncrypted`),
+/// 2) `%PROGRAMDATA%\bilby-ftpd\config\admin.env` (fallback `C:\ProgramData\bilby-ftpd\config\admin.env`) on Windows,
+/// 3) `BILBY_ADMIN_USER`, `BILBY_ADMIN_PASS`, `BILBY_TOKEN_SECRET` env vars, then CSPRNG token secret.
 fn load_api_credentials() -> (String, String, String) {
     let mut user = env::var("BILBY_ADMIN_USER").ok();
     let mut pass = env::var("BILBY_ADMIN_PASS").ok();
     let mut secret = env::var("BILBY_TOKEN_SECRET").ok();
 
+    let mut loaded = false;
     if let Ok(cred_dir) = env::var("CREDENTIALS_DIRECTORY") {
         let cred_path = Path::new(&cred_dir).join("admin.env");
-        if let Ok(raw) = std::fs::read_to_string(&cred_path) {
-            for line in raw.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
-                    match k.trim() {
-                        "BILBY_ADMIN_USER" if !val.is_empty() => user = Some(val),
-                        "BILBY_ADMIN_PASS" if !val.is_empty() => pass = Some(val),
-                        "BILBY_TOKEN_SECRET" if !val.is_empty() => secret = Some(val),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        loaded = load_env_file_into(&cred_path, &mut user, &mut pass, &mut secret);
     }
+
+    #[cfg(windows)]
+    if !loaded {
+        let program_data =
+            env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+        let win_cred_path = Path::new(&program_data)
+            .join("bilby-ftpd")
+            .join("config")
+            .join("admin.env");
+        loaded = load_env_file_into(&win_cred_path, &mut user, &mut pass, &mut secret);
+    }
+    let _ = loaded;
 
     let admin_user = user.unwrap_or_else(|| "admin".to_owned());
     let admin_pass = pass.unwrap_or_else(|| "change-me".to_owned());
@@ -249,6 +310,33 @@ fn load_api_credentials() -> (String, String, String) {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     });
     (admin_user, admin_pass, token_secret)
+}
+
+fn load_env_file_into(
+    path: &Path,
+    user: &mut Option<String>,
+    pass: &mut Option<String>,
+    secret: &mut Option<String>,
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+            match k.trim() {
+                "BILBY_ADMIN_USER" if !val.is_empty() => *user = Some(val),
+                "BILBY_ADMIN_PASS" if !val.is_empty() => *pass = Some(val),
+                "BILBY_TOKEN_SECRET" if !val.is_empty() => *secret = Some(val),
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

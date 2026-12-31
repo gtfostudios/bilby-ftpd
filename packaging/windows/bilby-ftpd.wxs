@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="bilby-ftpd"
+           Manufacturer="GTFO Studios"
+           Version="$(var.Version)"
+           UpgradeCode="96B8707B-E1E9-4CF5-93FD-B22BA166AA7E"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Clean-room, memory-safe Rust SFTP and FTPS server"
+                        Manufacturer="GTFO Studios" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/gtfostudios/bilby-ftpd" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/gtfostudios/bilby-ftpd/issues" />
+    <Property Id="ARPCOMMENTS" Value="Memory-safe Rust SFTP and FTPS server with native Windows service support" />
+
+    <Feature Id="MainFeature"
+             Title="bilby-ftpd"
+             Description="bilby-ftpd server binary, Windows Service registration, setup script, config template, documentation, and PATH registration."
+             Level="1">
+      <ComponentGroupRef Id="BinaryComponents" />
+      <ComponentGroupRef Id="ScriptComponents" />
+      <ComponentGroupRef Id="ConfigComponents" />
+      <ComponentGroupRef Id="DocComponents" />
+      <ComponentGroupRef Id="PathComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="bilby-ftpd">
+        <Directory Id="BINFOLDER" Name="bin" />
+        <Directory Id="SCRIPTSFOLDER" Name="scripts" />
+        <Directory Id="CONFIGFOLDER" Name="config" />
+      </Directory>
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="BinaryComponents" Directory="BINFOLDER">
+      <Component Id="BilbyBinary" Guid="704CEF86-4735-45F0-9A83-C3FFE4DF1A37">
+        <File Id="BilbyExe" Source="$(var.BinDir)\bilby-ftpd.exe" KeyPath="yes" />
+        <ServiceInstall Id="BilbyServiceInstall"
+                        Type="ownProcess"
+                        Name="BilbyFtpd"
+                        DisplayName="bilby-ftpd SFTP &amp; FTPS Server"
+                        Description="Clean-room, memory-safe Rust SFTP and FTPS server"
+                        Start="demand"
+                        Account="NT AUTHORITY\LocalService"
+                        ErrorControl="normal"
+                        Arguments='--service --config "C:\ProgramData\bilby-ftpd\config\bilby-ftpd.toml"' />
+        <ServiceControl Id="BilbyServiceControl"
+                        Name="BilbyFtpd"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ScriptComponents" Directory="SCRIPTSFOLDER">
+      <Component Id="SetupScript" Guid="8581596A-E468-42EF-9E77-F84AF9605D6B">
+        <File Id="SetupPs1" Source="packaging/windows/setup.ps1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ConfigComponents" Directory="CONFIGFOLDER">
+      <Component Id="ConfigTemplate" Guid="E923A482-DFCA-426D-BBCB-782DBE8F704E">
+        <File Id="ConfigExampleToml" Source="packaging/windows/bilby-ftpd.toml.example" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DocComponents" Directory="INSTALLFOLDER">
+      <Component Id="ReadmeDoc" Guid="781ADC51-5348-48F3-8675-25C43B7B579E">
+        <File Id="ReadmeMd" Source="README.md" KeyPath="yes" />
+      </Component>
+      <Component Id="ChangelogDoc" Guid="C5522D7A-EAAF-4ED8-AD18-25FB68B1BABB">
+        <File Id="ChangelogMd" Source="CHANGELOG.md" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseMitDoc" Guid="403D5023-1753-490E-9EE6-8F31C8308B4B">
+        <File Id="LicenseMit" Source="LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseApacheDoc" Guid="3B2EBD39-53D9-42E4-9880-FC99C0D4B432">
+        <File Id="LicenseApache" Source="LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="PathComponents" Directory="INSTALLFOLDER">
+      <Component Id="SystemPathEntry" Guid="B6EEE4CA-9FC4-428D-BD91-BEFB01F161B7">
+        <RegistryKey Root="HKLM" Key="Software\bilby-ftpd">
+          <RegistryValue Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
+        </RegistryKey>
+        <Environment Id="UpdateSystemPath"
+                     Name="PATH"
+                     Value="[BINFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

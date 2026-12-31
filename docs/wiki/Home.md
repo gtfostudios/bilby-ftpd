@@ -7,6 +7,7 @@ Operator guides, command reference, and configuration notes for `bilby-ftpd` v0.
 | Goal | Wiki Page |
 | :--- | :--- |
 | Build from source, create a config, and run your first SFTP/FTPS test | [[Getting Started\|Getting-Started]] |
+| Install the `.msi` or `.zip` on Windows, configure NTFS ACLs, and manage `BilbyFtpd` | [[Windows Installation\|Windows-Installation]] |
 | Configure TOML sections, users, quotas, permissions, CIDRs, and `users_file` | [[Configuration and Users\|Configuration-and-Users]] |
 | Run the daemon, hash passwords, or inspect CLI flags and environment variables | [[bilby-ftpd\|bilby-ftpd]] |
 | Migrate configs and users from SFTPGo, ProFTPD, Pure-FTPd, OpenSSH, or unFTP | [[bilby-ftpd-migrate\|bilby-ftpd-migrate]] |

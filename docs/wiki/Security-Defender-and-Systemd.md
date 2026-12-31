@@ -139,6 +139,7 @@ If `users_file` lives under `/etc/bilby-ftpd/users.toml` while `ProtectSystem=st
 
 ## See Also
 
+- [[Windows Installation|Windows-Installation]]
 - [[Admin API and Metrics|Admin-API-and-Metrics]]
 - [[Configuration and Users|Configuration-and-Users]]
 - [[FTPS and TLS|FTPS-and-TLS]]

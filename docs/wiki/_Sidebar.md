@@ -1,6 +1,7 @@
 ### Start Here
 - [[Home]]
 - [[Getting Started|Getting-Started]]
+- [[Windows Installation|Windows-Installation]]
 - [[Configuration and Users|Configuration-and-Users]]
 
 ### Command Reference

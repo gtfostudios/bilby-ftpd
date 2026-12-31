@@ -6,6 +6,7 @@ Runs the unified SFTP v3, FTPS (explicit TLS 1.3), Admin API, and Prometheus met
 
 ```sh
 bilby-ftpd [--config <PATH> | -c <PATH>]
+bilby-ftpd --service [--config <PATH> | -c <PATH>]
 bilby-ftpd --version | -V
 bilby-ftpd hash-password [plaintext]
 bilby-ftpd migrate --config <PATH> [OPTIONS]
@@ -44,7 +45,8 @@ bilby-ftpd migrate --from sftpgo --config /etc/sftpgo/sftpgo.json --data /var/li
 
 | Flag | Default | Notes |
 | :--- | :--- | :--- |
-| `-c, --config <PATH>` | none | Load TOML configuration (and optional `users_file`) and start enabled listeners. If omitted, prints a one-line summary of defaults and exits `0`. |
+| `-c, --config <PATH>` | none | Load TOML configuration (and optional `users_file`) and start enabled listeners. If omitted in console mode, prints a one-line summary of defaults and exits `0`. |
+| `--service` | off | Windows only. Runs under the Windows Service Control Manager as service `BilbyFtpd`, handling `Interrogate`, `Stop`, and `Shutdown`. Defaults `--config` to `C:\ProgramData\bilby-ftpd\config\bilby-ftpd.toml` when omitted. On non-Windows targets, prints `--service is only supported on Windows` and exits `1`. |
 | `-V, --version` | none | Print `bilby-ftpd <version>` and exit `0`. Checked anywhere in the argument list before subcommand dispatch. |
 
 ### `hash-password`
@@ -64,7 +66,7 @@ Converts configurations and user databases from SFTPGo, ProFTPD, Pure-FTPd, Open
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
 | `BILBY_WORKER_THREADS` | `2` | Tokio worker thread count, clamped to `1..=16`. Each worker uses a `512 KiB` stack. Unparseable values fall back to `2`. |
-| `CREDENTIALS_DIRECTORY` | unset | When provided (for example by systemd `LoadCredentialEncrypted`), reads `$CREDENTIALS_DIRECTORY/admin.env` for `KEY=VALUE` pairs. Non-empty `BILBY_ADMIN_USER`, `BILBY_ADMIN_PASS`, and `BILBY_TOKEN_SECRET` values in that file override process environment variables. |
+| `CREDENTIALS_DIRECTORY` | unset | When provided (for example by systemd `LoadCredentialEncrypted`), reads `$CREDENTIALS_DIRECTORY/admin.env` for `KEY=VALUE` pairs. On Windows, if that file is not loaded, checks `%PROGRAMDATA%\bilby-ftpd\config\admin.env` (falling back to `C:\ProgramData\bilby-ftpd\config\admin.env`). Non-empty `BILBY_ADMIN_USER`, `BILBY_ADMIN_PASS`, and `BILBY_TOKEN_SECRET` values in `admin.env` override process environment variables. |
 | `BILBY_ADMIN_USER` | `admin` | Username for the Admin API listener. |
 | `BILBY_ADMIN_PASS` | `change-me` | Password for the Admin API listener. Change this in production via `admin.env` or environment config. |
 | `BILBY_TOKEN_SECRET` | random 64 hex chars | Signing secret for Admin API tokens. If unset or empty, a 32-byte CSPRNG value is generated at startup. |
@@ -92,7 +94,7 @@ FTPS loads TLS certificates only when both `tls_cert_path` and `tls_key_path` ex
 
 On Unix, sending `SIGHUP` reloads `--config` (including any referenced `users_file`) and replaces the active in-memory user directory without dropping running listeners. A successful reload logs `bilby-ftpd SIGHUP reloaded <N> user(s)` to stderr. If reading or parsing fails, the daemon logs `bilby-ftpd SIGHUP reload failed: <error>` and keeps serving the previous user list. Listener bind addresses, TLS certificates, and defender settings are not reloaded by `SIGHUP` and require a restart.
 
-Sending `SIGINT` (Ctrl+C) triggers shutdown, logs `bilby-ftpd shutting down cleanly` to stderr, and aborts active listener and signal tasks.
+Sending `SIGINT` (Ctrl+C), Unix `SIGTERM`, or Windows Service `Stop`/`Shutdown` triggers shutdown, logs `bilby-ftpd shutting down cleanly` to stderr, and aborts active listener and signal tasks.
 
 All errors return a non-zero exit status (`1`) and print the error message to stderr. Passing `--config` or `-c` without a following path fails with `--config requires a path argument`.
 

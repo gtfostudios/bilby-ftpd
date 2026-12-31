@@ -4,7 +4,7 @@ This guide walks through building `bilby-ftpd` from source, generating a minimal
 
 ## Minimal Working Setup
 
-Build the release binary from the repository root (requires Rust 1.82 or newer):
+Build the release binary from the repository root (requires Rust 1.88 or newer):
 
 ```sh
 cargo build --release -p bilby-ftpd
@@ -80,7 +80,7 @@ When started with `--config`, the daemon loads the TOML file, merges any users f
 
 The Tokio runtime defaults to `2` worker threads with `512 KiB` thread stacks to keep idle memory low. Override the thread count with `BILBY_WORKER_THREADS` (clamped to `1..=16`).
 
-For production installs, copy `deploy/bilby-ftpd.service` to `/etc/systemd/system/bilby-ftpd.service` and place configuration under `/etc/bilby-ftpd/`. See [[Security, Defender, and Systemd|Security-Defender-and-Systemd]] for sandboxing and credential setup.
+For production installs on Linux, copy `deploy/bilby-ftpd.service` to `/etc/systemd/system/bilby-ftpd.service` and place configuration under `/etc/bilby-ftpd/`. See [[Security, Defender, and Systemd|Security-Defender-and-Systemd]] for sandboxing and credential setup. On Windows, use the `.msi` installer and `setup.ps1` script documented in [[Windows Installation|Windows-Installation]].
 
 ## Common Pitfalls
 
