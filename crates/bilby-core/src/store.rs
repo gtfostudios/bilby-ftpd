@@ -169,7 +169,7 @@ mod tests {
 
         std::fs::write(
             &cfg_toml,
-            format!("users_file = \"{}\"\n", users_toml.display()),
+            format!("users_file = {:?}\n", users_toml.display().to_string()),
         )
         .unwrap();
         let reloaded = ServerConfig::load_from_file(&cfg_toml).unwrap();
