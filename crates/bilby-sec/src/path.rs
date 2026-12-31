@@ -43,16 +43,21 @@ impl fmt::Display for PathError {
 impl std::error::Error for PathError {}
 
 /// Pure lexical path normalization matching POSIX `normpath` (does not touch the filesystem).
+/// Preserves Windows drive/UNC prefixes and root separators so `ensure_confined_output_path`
+/// works identically on Unix and Windows.
 pub fn normalize_lex_path(raw: &str) -> PathBuf {
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
     let mut stack: Vec<std::ffi::OsString> = Vec::new();
-    let is_abs = raw.starts_with('/');
     for comp in Path::new(raw).components() {
         match comp {
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
             Component::ParentDir => {
                 if !stack.is_empty() {
                     stack.pop();
-                } else if !is_abs {
+                } else if !has_root && prefix.is_none() {
                     stack.push(std::ffi::OsString::from(".."));
                 }
             }
@@ -60,8 +65,14 @@ pub fn normalize_lex_path(raw: &str) -> PathBuf {
         }
     }
     let mut out = PathBuf::new();
-    if is_abs {
-        out.push("/");
+    match (prefix, has_root) {
+        (Some(mut p), true) => {
+            p.push(std::path::MAIN_SEPARATOR_STR);
+            out.push(p);
+        }
+        (Some(p), false) => out.push(p),
+        (None, true) => out.push(std::path::MAIN_SEPARATOR_STR),
+        (None, false) => {}
     }
     for seg in stack {
         out.push(seg);
