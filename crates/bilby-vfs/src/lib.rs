@@ -58,7 +58,7 @@ impl VirtualMount {
     ) -> io::Result<Self> {
         let mut prefix = normalize_lex_path(virtual_prefix.as_ref())
             .to_string_lossy()
-            .into_owned();
+            .replace('\\', "/");
         if !prefix.starts_with('/') {
             prefix.insert(0, '/');
         }
@@ -165,9 +165,11 @@ impl VirtualFs {
         } else {
             format!("/{client_path}")
         };
+        // Keep protocol virtual paths strictly POSIX (`/`) across all OSes;
+        // on Windows, `PathBuf::push` inserts `\` which would break mount prefix matching.
         let norm = normalize_lex_path(&with_leading)
             .to_string_lossy()
-            .into_owned();
+            .replace('\\', "/");
         if norm.is_empty() {
             Ok("/".to_owned())
         } else if norm.starts_with('/') {

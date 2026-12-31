@@ -25,7 +25,7 @@ jobs:
           key: ci-linux
 
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -51,7 +51,7 @@ jobs:
           key: ci-windows
 
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
