@@ -57,7 +57,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build release binary
-        run: cargo build --release --locked -p bilby-ftpd
+        run: cargo build --release --locked -p dinkyftpd
 
       - name: Install WiX v5 and dry-run MSI build
         shell: pwsh
@@ -65,7 +65,7 @@ jobs:
           dotnet tool install --global wix --version 5.*
           $env:Path = "$env:USERPROFILE\.dotnet\tools;$env:Path"
           $VER = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-          $MSI = Join-Path $env:RUNNER_TEMP "bilby-ftpd-$VER-windows-x86_64.msi"
-          wix build -arch x64 -d Version="$VER" -d BinDir="target\release" -o $MSI packaging/windows/bilby-ftpd.wxs
+          $MSI = Join-Path $env:RUNNER_TEMP "dinkyftpd-$VER-windows-x86_64.msi"
+          wix build -arch x64 -d Version="$VER" -d BinDir="target\release" -o $MSI packaging/windows/dinkyftpd.wxs
           if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
           Test-Path $MSI

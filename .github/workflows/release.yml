@@ -55,20 +55,20 @@ jobs:
         shell: bash
         run: |
           RUSTFLAGS="--remap-path-prefix=${HOME}=/build --remap-path-prefix=${PWD}=/src" \
-            cargo build --release --locked -p bilby-ftpd
+            cargo build --release --locked -p dinkyftpd
 
       - name: Build release binary (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$PWD=/src"
-          cargo build --release --locked -p bilby-ftpd
+          cargo build --release --locked -p dinkyftpd
 
       - name: Verify no host path leaks in binary (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          if strings target/release/bilby-ftpd | grep -Fq "$HOME"; then
+          if strings target/release/dinkyftpd | grep -Fq "$HOME"; then
             echo "ERROR: home directory path leaked into binary" >&2
             exit 1
           fi
@@ -86,9 +86,9 @@ jobs:
           else
             TAG="v$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)"
           fi
-          STAGE="bilby-ftpd-${TAG}-${LABEL}"
+          STAGE="dinkyftpd-${TAG}-${LABEL}"
           mkdir -p "$STAGE"
-          cp target/release/bilby-ftpd README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
+          cp target/release/dinkyftpd README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           echo "ARTIFACT=${STAGE}.tar.gz" >> "$GITHUB_ENV"
 
@@ -105,7 +105,7 @@ jobs:
           else
             PKG_VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)"
           fi
-          export PKG_VERSION PKG_ARCH PKG_BIN_PATH="./target/release/bilby-ftpd"
+          export PKG_VERSION PKG_ARCH PKG_BIN_PATH="./target/release/dinkyftpd"
 
           NFPM_DEB="nfpm_${NFPM_VERSION}_${PKG_ARCH}.deb"
           curl -fsSL -o "/tmp/${NFPM_DEB}" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${NFPM_DEB}"
@@ -133,18 +133,18 @@ jobs:
           } else {
             $TAG = "v$VER"
           }
-          $STAGE = "bilby-ftpd-$TAG-$env:LABEL"
+          $STAGE = "dinkyftpd-$TAG-$env:LABEL"
           New-Item -ItemType Directory -Force -Path "$STAGE\bin", "$STAGE\scripts", "$STAGE\config" | Out-Null
-          Copy-Item target/release/bilby-ftpd.exe -Destination "$STAGE\bin\bilby-ftpd.exe"
+          Copy-Item target/release/dinkyftpd.exe -Destination "$STAGE\bin\dinkyftpd.exe"
           Copy-Item packaging/windows/setup.ps1 -Destination "$STAGE\scripts\setup.ps1"
-          Copy-Item packaging/windows/bilby-ftpd.toml.example -Destination "$STAGE\config\bilby-ftpd.toml.example"
+          Copy-Item packaging/windows/dinkyftpd.toml.example -Destination "$STAGE\config\dinkyftpd.toml.example"
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md -Destination $STAGE
           Compress-Archive -Path $STAGE -DestinationPath "$STAGE.zip" -Force
 
           dotnet tool install --global wix --version 5.*
           $env:Path = "$env:USERPROFILE\.dotnet\tools;$env:Path"
-          $MSI = "bilby-ftpd-$VER-$env:LABEL.msi"
-          wix build -arch x64 -d Version="$VER" -d BinDir="$STAGE\bin" -o $MSI packaging/windows/bilby-ftpd.wxs
+          $MSI = "dinkyftpd-$VER-$env:LABEL.msi"
+          wix build -arch x64 -d Version="$VER" -d BinDir="$STAGE\bin" -o $MSI packaging/windows/dinkyftpd.wxs
           if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
@@ -189,18 +189,18 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum bilby-ftpd-*.tar.gz bilby-ftpd_*.deb bilby-ftpd-*.rpm bilby-ftpd-*.zip bilby-ftpd-*.msi > SHA256SUMS
+          sha256sum dinkyftpd-*.tar.gz dinkyftpd_*.deb dinkyftpd-*.rpm dinkyftpd-*.zip dinkyftpd-*.msi > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/bilby-ftpd-*.tar.gz
-            dist/bilby-ftpd_*.deb
-            dist/bilby-ftpd-*.rpm
-            dist/bilby-ftpd-*.zip
-            dist/bilby-ftpd-*.msi
+            dist/dinkyftpd-*.tar.gz
+            dist/dinkyftpd_*.deb
+            dist/dinkyftpd-*.rpm
+            dist/dinkyftpd-*.zip
+            dist/dinkyftpd-*.msi
             dist/SHA256SUMS
           generate_release_notes: true
           prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
