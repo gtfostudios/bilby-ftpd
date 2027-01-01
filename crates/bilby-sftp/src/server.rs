@@ -7,8 +7,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bilby_core::acl::Permissions;
@@ -16,14 +18,123 @@ use bilby_core::auth::{verify_password, verify_public_key};
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
 use bilby_defender::{BandwidthLimiter, Defender};
+use bilby_net::cidr::CidrSet;
+use bilby_net::proxy::{parse_proxy_header, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN};
 use bilby_net::ratelimit::RateLimitDecision;
 use bilby_vfs::{QuotaTracker, VirtualFs, VirtualMount};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
 use russh::{cipher, kex, Channel, ChannelId, Preferred};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stream wrapper that drains leftover bytes buffered while parsing a PROXY header
+/// before forwarding subsequent reads directly to the underlying socket.
+struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            if self.pos == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_proxy_header_from_stream(
+    mut stream: TcpStream,
+    raw_peer_ip: IpAddr,
+    timeout: Duration,
+) -> io::Result<(PrefixedStream<TcpStream>, IpAddr)> {
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 512];
+
+    let parsed = tokio::time::timeout(timeout, async {
+        loop {
+            if !buf.is_empty() {
+                match parse_proxy_header(&buf) {
+                    Ok(ProxyParseResult::Complete { header, consumed }) => {
+                        let leftover = buf.split_off(consumed);
+                        return Ok((header.effective_client_ip(raw_peer_ip), leftover));
+                    }
+                    Ok(ProxyParseResult::Incomplete { .. }) => {}
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid PROXY header: {e}"),
+                        ));
+                    }
+                }
+            }
+            if buf.len() >= MAX_PROXY_V2_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PROXY header exceeded maximum length",
+                ));
+            }
+            let max_read = chunk.len().min(MAX_PROXY_V2_HEADER_LEN - buf.len());
+            let n = stream.read(&mut chunk[..max_read]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before PROXY header completed",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PROXY header read timed out"))??;
+
+    Ok((PrefixedStream::new(stream, parsed.1), parsed.0))
+}
 
 use crate::session::SftpSession;
 use crate::wire::{
@@ -120,6 +231,7 @@ pub struct SftpServerState {
     pub config: Arc<ServerConfig>,
     pub users: Arc<UserDirectory>,
     pub defender: Arc<Defender>,
+    trusted_proxies: Arc<CidrSet>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -130,12 +242,23 @@ impl SftpServerState {
         users: Arc<UserDirectory>,
         defender: Arc<Defender>,
     ) -> Self {
+        // Fail closed to empty CIDR set on invalid entries; daemon startup validates strictly.
+        let trusted_proxies =
+            Arc::new(CidrSet::from_entries(&config.trusted_proxy_cidrs).unwrap_or_default());
         Self {
             config,
             users,
             defender,
+            trusted_proxies,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Override the trusted reverse-proxy CIDR set permitted to send PROXY Protocol headers.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, cidrs: Arc<CidrSet>) -> Self {
+        self.trusted_proxies = cidrs;
+        self
     }
 
     /// Attach a shared active-connection counter (used by daemon metrics/health endpoints).
@@ -234,25 +357,40 @@ impl BilbySftpServer {
     ///
     /// # Errors
     /// Returns an `io::Error` if SSH configuration or listener execution fails.
-    pub async fn run_on_socket(mut self, listener: TcpListener) -> io::Result<()> {
+    pub async fn run_on_socket(self, listener: TcpListener) -> io::Result<()> {
         let ssh_cfg = self.build_ssh_config()?;
-        self.run_on_socket_with_config(ssh_cfg, &listener).await
-    }
-
-    async fn run_on_socket_with_config(
-        &mut self,
-        config: Arc<russh::server::Config>,
-        listener: &TcpListener,
-    ) -> io::Result<()> {
-        self.run_on_socket_inner(config, listener).await
-    }
-
-    async fn run_on_socket_inner(
-        &mut self,
-        config: Arc<russh::server::Config>,
-        listener: &TcpListener,
-    ) -> io::Result<()> {
-        russh::server::Server::run_on_socket(self, config, listener).await
+        loop {
+            let (tcp_stream, raw_peer) = listener.accept().await?;
+            let mut srv = self.clone();
+            let cfg = Arc::clone(&ssh_cfg);
+            let trusted = Arc::clone(&srv.state.trusted_proxies);
+            tokio::spawn(async move {
+                // Only parse PROXY headers from explicitly configured trusted proxies.
+                if trusted.contains(raw_peer.ip()) {
+                    let Ok((stream, effective_ip)) = read_proxy_header_from_stream(
+                        tcp_stream,
+                        raw_peer.ip(),
+                        PROXY_HEADER_TIMEOUT,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    if srv.state.defender.is_banned(effective_ip) {
+                        return;
+                    }
+                    let effective_peer = SocketAddr::new(effective_ip, raw_peer.port());
+                    let handler = russh::server::Server::new_client(&mut srv, Some(effective_peer));
+                    let _ = russh::server::run_stream(cfg, stream, handler).await;
+                } else {
+                    if srv.state.defender.is_banned(raw_peer.ip()) {
+                        return;
+                    }
+                    let handler = russh::server::Server::new_client(&mut srv, Some(raw_peer));
+                    let _ = russh::server::run_stream(cfg, tcp_stream, handler).await;
+                }
+            });
+        }
     }
 }
 

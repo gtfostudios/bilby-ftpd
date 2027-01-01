@@ -16,6 +16,28 @@ use bilby_sec::fs::atomic_write_file;
 use bilby_sec::hash::HashAlgorithm;
 use bilby_sec::path::{ensure_confined_path, normalize_lex_path, PathError};
 
+/// OpenSSH `PROTOCOL` §3.4 `statvfs@openssh.com` mount flag bits.
+#[cfg(unix)]
+const SSH_FXE_STATVFS_ST_RDONLY: u64 = 0x1;
+#[cfg(unix)]
+const SSH_FXE_STATVFS_ST_NOSUID: u64 = 0x2;
+
+/// Filesystem usage statistics matching OpenSSH `statvfs@openssh.com` v2 wire fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatVfs {
+    pub f_bsize: u64,
+    pub f_frsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_favail: u64,
+    pub f_fsid: u64,
+    pub f_flag: u64,
+    pub f_namemax: u64,
+}
+
 /// Errors returned by `VirtualFs` operations.
 #[derive(Debug)]
 pub enum VfsError {
@@ -336,6 +358,96 @@ impl VirtualFs {
         Ok(())
     }
 
+    /// Create a hard link at `new_virtual` pointing to regular file `old_virtual`.
+    /// Both paths must stay confined under the same mount root; directories, symlinks,
+    /// cross-mount targets, and existing destinations are rejected.
+    ///
+    /// # Errors
+    /// Returns `VfsError` on permission denial, path escape, cross-mount link, non-file source,
+    /// existing destination, quota violation, or I/O error.
+    pub fn hardlink(&mut self, old_virtual: &str, new_virtual: &str) -> Result<(), VfsError> {
+        let old_norm = Self::normalize_virtual(old_virtual)?;
+        let new_norm = Self::normalize_virtual(new_virtual)?;
+        let (old_root, old_rel, _) = self.select_mount(&old_norm);
+        let (new_root, _, _) = self.select_mount(&new_norm);
+        if old_rel.is_empty() {
+            return Err(VfsError::Path(PathError::Empty));
+        }
+
+        // 1. Check permissions and confinement on both endpoints.
+        let old_phys = self.resolve_existing(old_virtual, Permissions::READ)?;
+        let (new_phys, _) = self.resolve_target(new_virtual, Permissions::WRITE)?;
+
+        // 2. Reject cross-mount hardlinks.
+        if old_root != new_root {
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cross-mount hardlink rejected",
+            )));
+        }
+
+        // 3. Reject directories and symlinks (both un-resolved leaf and canonical target).
+        let old_candidate = old_root.join(old_rel);
+        let old_leaf_meta = fs::symlink_metadata(&old_candidate)?;
+        let old_meta = fs::symlink_metadata(&old_phys)?;
+        if !old_leaf_meta.file_type().is_file() || !old_meta.file_type().is_file() {
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hardlink source must be a regular file",
+            )));
+        }
+
+        // 4. Refuse to overwrite an existing destination (including dangling symlinks).
+        if new_phys.symlink_metadata().is_ok() {
+            return Err(VfsError::AlreadyExists(new_norm));
+        }
+
+        // 5. Enforce file-count quota and link safely.
+        self.quota.check_add(0, 1)?;
+        fs::hard_link(&old_phys, &new_phys)?;
+        self.quota.record_add(0, 1);
+        Ok(())
+    }
+
+    /// Return filesystem usage statistics matching OpenSSH `statvfs@openssh.com` v2.
+    /// Returns `Ok(None)` on non-Unix platforms.
+    ///
+    /// # Errors
+    /// Returns `VfsError` on permission denial, path escape, or OS I/O error.
+    pub fn statvfs(&self, virtual_path: &str) -> Result<Option<StatVfs>, VfsError> {
+        let resolved = self.resolve_existing(virtual_path, Permissions::LIST)?;
+        #[cfg(unix)]
+        {
+            let st = rustix::fs::statvfs(&resolved)
+                .map_err(|e| VfsError::Io(io::Error::from_raw_os_error(e.raw_os_error())))?;
+            let mut f_flag = 0u64;
+            if st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+                f_flag |= SSH_FXE_STATVFS_ST_RDONLY;
+            }
+            if st.f_flag.contains(rustix::fs::StatVfsMountFlags::NOSUID) {
+                f_flag |= SSH_FXE_STATVFS_ST_NOSUID;
+            }
+            Ok(Some(StatVfs {
+                f_bsize: st.f_bsize,
+                f_frsize: st.f_frsize,
+                f_blocks: st.f_blocks,
+                f_bfree: st.f_bfree,
+                f_bavail: st.f_bavail,
+                f_files: st.f_files,
+                f_ffree: st.f_ffree,
+                f_favail: st.f_favail,
+                f_fsid: st.f_fsid,
+                f_flag,
+                f_namemax: st.f_namemax,
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = resolved;
+            Ok(None)
+        }
+    }
+
     /// Atomically upload `data` to `client_path` (temp file + `fsync` + atomic rename).
     /// Enforces ACLs (`WRITE`, plus `OVERWRITE` if target exists), parent confinement, and quotas.
     ///
@@ -488,5 +600,143 @@ mod tests {
         assert!(vfs
             .resolve_existing("/hello.txt\0.jpg", Permissions::READ)
             .is_err());
+    }
+
+    #[test]
+    fn hardlink_enforces_confinement_mount_boundary_file_type_and_quota() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("src.txt"), b"linked-data").unwrap();
+        fs::create_dir(home.path().join("dir")).unwrap();
+        fs::write(shared.path().join("ro.txt"), b"shared-data").unwrap();
+
+        let mount = VirtualMount::new("/shared", shared.path(), Permissions::READ_ONLY).unwrap();
+        let quota = QuotaTracker::new(
+            QuotaConfig {
+                max_bytes: 0,
+                max_files: 2,
+                ..Default::default()
+            },
+            0,
+            1,
+        );
+        let mut vfs = VirtualFs::new(
+            home.path(),
+            Permissions::ALL,
+            vec![mount],
+            vec![],
+            quota,
+        )
+        .unwrap();
+
+        // Successful hardlink shares contents and inode (on Unix) and increments used_files.
+        vfs.hardlink("/src.txt", "/dst.txt").unwrap();
+        assert_eq!(fs::read(home.path().join("dst.txt")).unwrap(), b"linked-data");
+        assert_eq!(vfs.quota.used_files, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let s = fs::metadata(home.path().join("src.txt")).unwrap();
+            let d = fs::metadata(home.path().join("dst.txt")).unwrap();
+            assert_eq!(s.ino(), d.ino());
+        }
+
+        // Quota file limit enforced.
+        assert!(matches!(
+            vfs.hardlink("/src.txt", "/over.txt"),
+            Err(VfsError::QuotaExceeded { .. })
+        ));
+
+        // Relax quota for remaining negative checks.
+        vfs.quota.limits.max_files = 0;
+
+        // Existing target rejected.
+        assert!(matches!(
+            vfs.hardlink("/src.txt", "/dst.txt"),
+            Err(VfsError::AlreadyExists(_))
+        ));
+
+        // Directory rejected.
+        assert!(vfs.hardlink("/dir", "/dir_link").is_err());
+
+        // Symlink rejected (Unix).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("src.txt"), home.path().join("sym.txt"))
+                .unwrap();
+            assert!(vfs.hardlink("/sym.txt", "/sym_link").is_err());
+        }
+
+        // Cross-mount rejected.
+        assert!(vfs.hardlink("/shared/ro.txt", "/escape.txt").is_err());
+
+        // Permission denied on read-only mount target.
+        assert!(matches!(
+            vfs.hardlink("/shared/ro.txt", "/shared/ro_link.txt"),
+            Err(VfsError::PermissionDenied { .. })
+        ));
+
+        // Path traversal is clamped inside the jail (never escapes home_root); NUL bytes and
+        // symlink directory escapes are rejected.
+        assert!(vfs.hardlink("/../../etc/passwd", "/pwn").is_err());
+        assert!(vfs.hardlink("/src.txt", "/bad\0name").is_err());
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), home.path().join("esc_dir")).unwrap();
+            assert!(vfs.hardlink("/src.txt", "/esc_dir/pwn").is_err());
+            assert!(!outside.path().join("pwn").exists());
+        }
+        vfs.hardlink("/src.txt", "/../clamped.txt").unwrap();
+        assert!(home.path().join("clamped.txt").exists());
+        assert!(!home.path().parent().unwrap().join("clamped.txt").exists());
+
+        // Missing READ permission denied.
+        let no_read = VirtualFs::new(
+            home.path(),
+            Permissions::WRITE,
+            vec![],
+            vec![],
+            QuotaTracker::default(),
+        );
+        assert!(matches!(
+            no_read.unwrap().hardlink("/src.txt", "/no_read_link"),
+            Err(VfsError::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn statvfs_returns_valid_stats_and_enforces_acl_and_confinement() {
+        let home = tempfile::tempdir().unwrap();
+        let deny_secret =
+            CompiledAclRule::new("/secret", Permissions::NONE, Permissions::LIST).unwrap();
+        fs::create_dir(home.path().join("secret")).unwrap();
+
+        let vfs = VirtualFs::new(
+            home.path(),
+            Permissions::READ_ONLY,
+            vec![],
+            vec![deny_secret],
+            QuotaTracker::default(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let st = vfs.statvfs("/").unwrap().expect("statvfs on unix");
+            assert!(st.f_bsize > 0);
+            assert!(st.f_frsize > 0);
+            assert!(st.f_namemax > 0);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(vfs.statvfs("/").unwrap().is_none());
+        }
+
+        assert!(matches!(
+            vfs.statvfs("/secret"),
+            Err(VfsError::PermissionDenied { .. })
+        ));
+        assert!(vfs.statvfs("/../../etc").is_err());
     }
 }

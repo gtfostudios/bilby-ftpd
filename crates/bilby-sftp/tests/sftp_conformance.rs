@@ -76,7 +76,13 @@ fn full_sftp_v3_lifecycle_and_openssh_extensions() {
             assert_eq!(*version, SFTP_PROTOCOL_VERSION);
             assert!(extensions
                 .iter()
-                .any(|(k, _)| k == "posix-rename@openssh.com"));
+                .any(|(k, v)| k == "posix-rename@openssh.com" && v == "1"));
+            assert!(extensions
+                .iter()
+                .any(|(k, v)| k == "hardlink@openssh.com" && v == "1"));
+            assert!(extensions
+                .iter()
+                .any(|(k, v)| k == "statvfs@openssh.com" && v == "2"));
             assert!(extensions.iter().any(|(k, _)| k == "limits@openssh.com"));
             assert!(extensions.iter().any(|(k, _)| k == "fsync@openssh.com"));
             assert!(extensions.iter().any(|(k, _)| k == "copy-data"));
@@ -387,6 +393,148 @@ deny = ["download", "delete"]
         denied_rm,
         SftpResponse::Status {
             code: StatusCode::PermissionDenied,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn openssh_hardlink_and_statvfs_extensions() {
+    let home = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("orig.txt"), b"hardlink-body").unwrap();
+    fs::create_dir(home.path().join("subdir")).unwrap();
+    fs::write(shared.path().join("ro.txt"), b"shared-body").unwrap();
+
+    let mut sess = build_session(home.path(), shared.path(), 1024);
+
+    // 1. hardlink@openssh.com round-trip succeeds.
+    let mut hl_payload = Vec::new();
+    write_string(&mut hl_payload, "/orig.txt");
+    write_string(&mut hl_payload, "/linked.txt");
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 20,
+            request: "hardlink@openssh.com".to_owned(),
+            payload: hl_payload.clone(),
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Ok,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(home.path().join("linked.txt")).unwrap(),
+        b"hardlink-body"
+    );
+
+    // Duplicate target fails cleanly.
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 21,
+            request: "hardlink@openssh.com".to_owned(),
+            payload: hl_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Failure,
+            ..
+        }
+    ));
+
+    // Directory source fails.
+    let mut dir_payload = Vec::new();
+    write_string(&mut dir_payload, "/subdir");
+    write_string(&mut dir_payload, "/subdir_link");
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 22,
+            request: "hardlink@openssh.com".to_owned(),
+            payload: dir_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Failure,
+            ..
+        }
+    ));
+
+    // Cross-mount hardlink fails.
+    let mut xmount_payload = Vec::new();
+    write_string(&mut xmount_payload, "/shared/ro.txt");
+    write_string(&mut xmount_payload, "/from_shared.txt");
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 23,
+            request: "hardlink@openssh.com".to_owned(),
+            payload: xmount_payload,
+        }),
+        SftpResponse::Status {
+            code: StatusCode::Failure,
+            ..
+        }
+    ));
+
+    // Malformed payload returns BadMessage.
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 24,
+            request: "hardlink@openssh.com".to_owned(),
+            payload: vec![0, 0],
+        }),
+        SftpResponse::Status {
+            code: StatusCode::BadMessage,
+            ..
+        }
+    ));
+
+    // 2. statvfs@openssh.com returns 88-byte (11 x u64) ExtendedReply on Unix.
+    let mut sv_payload = Vec::new();
+    write_string(&mut sv_payload, "/");
+    let sv_resp = sess.handle_request(SftpRequest::Extended {
+        id: 25,
+        request: "statvfs@openssh.com".to_owned(),
+        payload: sv_payload,
+    });
+    #[cfg(unix)]
+    match sv_resp {
+        SftpResponse::ExtendedReply { id: 25, payload } => {
+            assert_eq!(payload.len(), 88);
+            let mut r = PacketReader::new(&payload);
+            let f_bsize = r.read_u64().unwrap();
+            let f_frsize = r.read_u64().unwrap();
+            let _f_blocks = r.read_u64().unwrap();
+            let _f_bfree = r.read_u64().unwrap();
+            let _f_bavail = r.read_u64().unwrap();
+            let _f_files = r.read_u64().unwrap();
+            let _f_ffree = r.read_u64().unwrap();
+            let _f_favail = r.read_u64().unwrap();
+            let _f_fsid = r.read_u64().unwrap();
+            let _f_flag = r.read_u64().unwrap();
+            let f_namemax = r.read_u64().unwrap();
+            assert!(f_bsize > 0);
+            assert!(f_frsize > 0);
+            assert!(f_namemax > 0);
+            assert!(r.remaining().is_empty());
+        }
+        other => panic!("unexpected statvfs reply: {other:?}"),
+    }
+    #[cfg(not(unix))]
+    assert!(matches!(
+        sv_resp,
+        SftpResponse::Status {
+            code: StatusCode::OpUnsupported,
+            ..
+        }
+    ));
+
+    // Malformed statvfs payload returns BadMessage.
+    assert!(matches!(
+        sess.handle_request(SftpRequest::Extended {
+            id: 26,
+            request: "statvfs@openssh.com".to_owned(),
+            payload: vec![],
+        }),
+        SftpResponse::Status {
+            code: StatusCode::BadMessage,
             ..
         }
     ));

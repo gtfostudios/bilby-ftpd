@@ -628,3 +628,173 @@ async fn ftps_bandwidth_limiter_throttles_upload() {
     assert_eq!(fs::metadata(home.path().join("throttled.bin")).unwrap().len(), 256 * 1024);
     task.abort();
 }
+
+fn build_v2_ipv4_proxy(src: [u8; 4], dst: [u8; 4], src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 12);
+    out.extend_from_slice(bilby_net::proxy::PROXY_V2_SIGNATURE);
+    out.push(0x21);
+    out.push(0x11);
+    out.extend_from_slice(&12u16.to_be_bytes());
+    out.extend_from_slice(&src);
+    out.extend_from_slice(&dst);
+    out.extend_from_slice(&src_port.to_be_bytes());
+    out.extend_from_slice(&dst_port.to_be_bytes());
+    out
+}
+
+#[tokio::test]
+async fn ftps_proxy_protocol_v1_v2_enforces_client_ip_and_blocks_untrusted_spoof() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = ServerConfig::default();
+    cfg.ftps.allow_plaintext_ftp = true;
+    cfg.ftps.passive_port_range = (0, 0);
+    cfg.trusted_proxy_cidrs = vec!["127.0.0.1/32".to_owned()];
+    cfg.users.push(UserConfig {
+        username: "alice".to_owned(),
+        enabled: true,
+        home_dir: home.path().to_path_buf(),
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec!["203.0.113.0/24".to_owned()],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![],
+        quota: QuotaConfig::default(),
+    });
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let defender = Arc::new(Defender::new(DefenderPolicy {
+        ban_threshold: 2,
+        exempt: bilby_net::cidr::CidrSet::from_entries(&["127.0.0.1/32".to_owned()]).unwrap(),
+        ..Default::default()
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = BilbyFtpsServer::new(cfg, users, Arc::clone(&defender), None, false);
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(listener).await;
+    });
+
+    // 1. PROXY v1 with allowed client IP succeeds, including passive data channel with matching PROXY v1.
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"PROXY TCP4 203.0.113.10 127.0.0.1 40010 2121\r\n")
+        .await
+        .unwrap();
+    let mut ctrl = AsyncBufReader::new(tcp);
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 220);
+    send_ftp_cmd(&mut ctrl, "USER alice").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 331);
+    send_ftp_cmd(&mut ctrl, "PASS pass123").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 230);
+
+    send_ftp_cmd(&mut ctrl, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(code, 229);
+    let data_port = parse_epsv_port(&line);
+    send_ftp_cmd(&mut ctrl, "STOR v1.txt").await;
+    let mut data_tcp = TcpStream::connect(SocketAddr::new(addr.ip(), data_port))
+        .await
+        .unwrap();
+    data_tcp
+        .write_all(b"PROXY TCP4 203.0.113.10 127.0.0.1 40011 50000\r\n")
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 150);
+    data_tcp.write_all(b"via-proxy-v1").await.unwrap();
+    data_tcp.shutdown().await.unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 226);
+    assert_eq!(fs::read(home.path().join("v1.txt")).unwrap(), b"via-proxy-v1");
+
+    // 2. PROXY v2 with allowed client IP succeeds, and mismatched data peer IP is rejected with 425.
+    let mut tcp2 = TcpStream::connect(addr).await.unwrap();
+    tcp2.write_all(&build_v2_ipv4_proxy([203, 0, 113, 20], [127, 0, 0, 1], 40020, 2121))
+        .await
+        .unwrap();
+    let mut ctrl2 = AsyncBufReader::new(tcp2);
+    assert_eq!(read_ftp_reply(&mut ctrl2).await.0, 220);
+    send_ftp_cmd(&mut ctrl2, "USER alice").await;
+    assert_eq!(read_ftp_reply(&mut ctrl2).await.0, 331);
+    send_ftp_cmd(&mut ctrl2, "PASS pass123").await;
+    assert_eq!(read_ftp_reply(&mut ctrl2).await.0, 230);
+
+    send_ftp_cmd(&mut ctrl2, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl2).await;
+    assert_eq!(code, 229);
+    let data_port2 = parse_epsv_port(&line);
+    send_ftp_cmd(&mut ctrl2, "STOR hijack.txt").await;
+    let mut data_tcp2 = TcpStream::connect(SocketAddr::new(addr.ip(), data_port2))
+        .await
+        .unwrap();
+    data_tcp2
+        .write_all(&build_v2_ipv4_proxy([198, 51, 100, 99], [127, 0, 0, 1], 40021, 50000))
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl2).await.0, 150);
+    assert_eq!(read_ftp_reply(&mut ctrl2).await.0, 425);
+    assert!(!home.path().join("hijack.txt").exists());
+
+    // 3. Repeated auth failures ban the REAL client IP (198.51.100.55), NOT 127.0.0.1.
+    let bad_ip: IpAddr = "198.51.100.55".parse().unwrap();
+    let mut tcp3 = TcpStream::connect(addr).await.unwrap();
+    tcp3.write_all(b"PROXY TCP4 198.51.100.55 127.0.0.1 40030 2121\r\n")
+        .await
+        .unwrap();
+    let mut ctrl3 = AsyncBufReader::new(tcp3);
+    assert_eq!(read_ftp_reply(&mut ctrl3).await.0, 220);
+    for _ in 0..2 {
+        send_ftp_cmd(&mut ctrl3, "USER alice").await;
+        let _ = read_ftp_reply(&mut ctrl3).await;
+        send_ftp_cmd(&mut ctrl3, "PASS wrong").await;
+        let _ = read_ftp_reply(&mut ctrl3).await;
+    }
+    assert!(defender.is_banned(bad_ip));
+    assert!(!defender.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    task.abort();
+
+    // 4. Untrusted peer (trusted_proxy_cidrs empty) sending forged PROXY header gets 500, NOT spoofed login.
+    let mut cfg_untrusted = ServerConfig::default();
+    cfg_untrusted.ftps.allow_plaintext_ftp = true;
+    cfg_untrusted.users.push(UserConfig {
+        username: "alice".to_owned(),
+        enabled: true,
+        home_dir: home.path().to_path_buf(),
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec!["203.0.113.0/24".to_owned()],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![],
+        quota: QuotaConfig::default(),
+    });
+    let cfg_u = Arc::new(cfg_untrusted);
+    let users_u = Arc::new(UserDirectory::from_users(cfg_u.users.clone()));
+    let def_u = Arc::new(Defender::new(DefenderPolicy::default()));
+    let listener_u = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_u = listener_u.local_addr().unwrap();
+    let srv_u = BilbyFtpsServer::new(cfg_u, users_u, def_u, None, false);
+    let task_u = tokio::spawn(async move {
+        let _ = srv_u.run_on_socket(listener_u).await;
+    });
+
+    let mut tcp_u = TcpStream::connect(addr_u).await.unwrap();
+    let mut ctrl_u = AsyncBufReader::new(&mut tcp_u);
+    assert_eq!(read_ftp_reply(&mut ctrl_u).await.0, 220);
+    send_ftp_cmd(&mut ctrl_u, "PROXY TCP4 203.0.113.10 127.0.0.1 40040 2121").await;
+    let (spoof_code, _) = read_ftp_reply(&mut ctrl_u).await;
+    assert!(
+        spoof_code == 500 || spoof_code == 530,
+        "expected unknown/unauthenticated command reply (500 or 530), got {spoof_code}"
+    );
+    send_ftp_cmd(&mut ctrl_u, "USER alice").await;
+    assert_eq!(read_ftp_reply(&mut ctrl_u).await.0, 331);
+    send_ftp_cmd(&mut ctrl_u, "PASS pass123").await;
+    assert_eq!(
+        read_ftp_reply(&mut ctrl_u).await.0,
+        530,
+        "untrusted peer must remain 127.0.0.1 and fail allowed_cidrs"
+    );
+    task_u.abort();
+}

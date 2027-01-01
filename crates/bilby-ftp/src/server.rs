@@ -9,25 +9,135 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bilby_core::acl::Permissions;
 use bilby_core::config::ServerConfig;
 use bilby_core::store::UserDirectory;
 use bilby_defender::{BandwidthLimiter, Defender};
-use bilby_net::cidr::normalize_ip;
+use bilby_net::cidr::{normalize_ip, CidrSet};
+use bilby_net::proxy::{parse_proxy_header, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN};
 use bilby_net::ratelimit::RateLimitDecision;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ServerSessionMemoryCache;
 use rustls::HandshakeKind;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
-    BufReader as AsyncBufReader,
+    BufReader as AsyncBufReader, ReadBuf,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Stream wrapper that drains leftover bytes buffered while parsing a PROXY header
+/// before forwarding subsequent reads directly to the underlying socket.
+struct PrefixedStream<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(inner: S, prefix: Vec<u8>) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            if self.pos == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn read_proxy_header_from_stream(
+    mut stream: TcpStream,
+    raw_peer_ip: IpAddr,
+    timeout: Duration,
+) -> io::Result<(PrefixedStream<TcpStream>, IpAddr)> {
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 512];
+
+    let parsed = tokio::time::timeout(timeout, async {
+        loop {
+            if !buf.is_empty() {
+                match parse_proxy_header(&buf) {
+                    Ok(ProxyParseResult::Complete { header, consumed }) => {
+                        let leftover = buf.split_off(consumed);
+                        return Ok((header.effective_client_ip(raw_peer_ip), leftover));
+                    }
+                    Ok(ProxyParseResult::Incomplete { .. }) => {}
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid PROXY header: {e}"),
+                        ));
+                    }
+                }
+            }
+            if buf.len() >= MAX_PROXY_V2_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PROXY header exceeded maximum length",
+                ));
+            }
+            let max_read = chunk.len().min(MAX_PROXY_V2_HEADER_LEN - buf.len());
+            let n = stream.read(&mut chunk[..max_read]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before PROXY header completed",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PROXY header read timed out"))??;
+
+    Ok((PrefixedStream::new(stream, parsed.1), parsed.0))
+}
 
 use crate::protocol::{
     format_epsv_reply, format_mlsx_entry, format_pasv_reply, parse_command_line, FtpReply,
@@ -95,6 +205,7 @@ pub struct BilbyFtpsServer {
     defender: Arc<Defender>,
     tls: Option<TlsAcceptor>,
     implicit_tls: bool,
+    trusted_proxies: Arc<CidrSet>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -107,14 +218,25 @@ impl BilbyFtpsServer {
         tls: Option<TlsAcceptor>,
         implicit_tls: bool,
     ) -> Self {
+        // Fail closed to empty CIDR set on invalid entries; daemon startup validates strictly.
+        let trusted_proxies =
+            Arc::new(CidrSet::from_entries(&config.trusted_proxy_cidrs).unwrap_or_default());
         Self {
             config,
             users,
             defender,
             tls,
             implicit_tls,
+            trusted_proxies,
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Override the trusted reverse-proxy CIDR set permitted to send PROXY Protocol headers.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, cidrs: Arc<CidrSet>) -> Self {
+        self.trusted_proxies = cidrs;
+        self
     }
 
     /// Share an external active-connection counter with the admin API `/metrics` and SFTP server.
@@ -139,15 +261,40 @@ impl BilbyFtpsServer {
         }
     }
 
-    async fn handle_connection(self, stream: TcpStream, peer_ip: IpAddr) -> io::Result<()> {
-        if self.defender.is_banned(peer_ip) {
-            return Ok(());
-        }
+    async fn handle_connection(self, stream: TcpStream, raw_peer_ip: IpAddr) -> io::Result<()> {
         let local_ip = stream
             .local_addr()
             .map(|a| a.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
+        // Only parse PROXY headers from explicitly configured trusted proxies.
+        if self.trusted_proxies.contains(raw_peer_ip) {
+            let (prefixed, peer_ip) =
+                read_proxy_header_from_stream(stream, raw_peer_ip, PROXY_HEADER_TIMEOUT).await?;
+            if self.defender.is_banned(peer_ip) {
+                return Ok(());
+            }
+            return self
+                .serve_control_stream(prefixed, peer_ip, local_ip)
+                .await;
+        }
+
+        if self.defender.is_banned(raw_peer_ip) {
+            return Ok(());
+        }
+        self.serve_control_stream(stream, raw_peer_ip, local_ip)
+            .await
+    }
+
+    async fn serve_control_stream<S>(
+        self,
+        stream: S,
+        peer_ip: IpAddr,
+        local_ip: IpAddr,
+    ) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         if self.implicit_tls {
             let Some(ref acceptor) = self.tls else {
                 return Ok(());
@@ -156,21 +303,26 @@ impl BilbyFtpsServer {
             write_reply(&mut tls_stream, &FtpReply::single(220, "bilby-ftpd ready.")).await?;
             let session =
                 FtpControlSession::new(self.config, self.users, self.defender, peer_ip, true);
-            run_control_loop(tls_stream, session, self.tls, local_ip).await
+            run_control_loop(tls_stream, session, self.tls, self.trusted_proxies, local_ip).await
         } else {
             let session =
                 FtpControlSession::new(self.config, self.users, self.defender, peer_ip, false);
-            run_plain_or_upgrade_loop(stream, session, self.tls, local_ip).await
+            run_plain_or_upgrade_loop(stream, session, self.tls, self.trusted_proxies, local_ip)
+                .await
         }
     }
 }
 
-async fn run_plain_or_upgrade_loop(
-    mut stream: TcpStream,
+async fn run_plain_or_upgrade_loop<S>(
+    mut stream: S,
     mut session: FtpControlSession,
     tls: Option<TlsAcceptor>,
+    trusted_proxies: Arc<CidrSet>,
     local_ip: IpAddr,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     write_reply(&mut stream, &FtpReply::single(220, "bilby-ftpd ready.")).await?;
     let mut reader = AsyncBufReader::new(stream);
     let mut pending_pasv: Option<TcpListener> = None;
@@ -207,10 +359,10 @@ async fn run_plain_or_upgrade_loop(
                     continue;
                 };
                 write_reply(reader.get_mut(), &reply).await?;
-                let tcp = reader.into_inner();
-                let tls_stream = acceptor.accept(tcp).await?;
+                let inner = reader.into_inner();
+                let tls_stream = acceptor.accept(inner).await?;
                 session.mark_tls_active();
-                return run_control_loop(tls_stream, session, tls, local_ip).await;
+                return run_control_loop(tls_stream, session, tls, trusted_proxies, local_ip).await;
             }
             SessionAction::OpenPassive { extended } => {
                 let (listener, port) =
@@ -227,8 +379,15 @@ async fn run_plain_or_upgrade_loop(
                 write_reply(reader.get_mut(), &reply).await?;
             }
             SessionAction::DataTransfer(op) => {
-                execute_data_transfer(reader.get_mut(), &mut session, &mut pending_pasv, &tls, op)
-                    .await?;
+                execute_data_transfer(
+                    reader.get_mut(),
+                    &mut session,
+                    &mut pending_pasv,
+                    &tls,
+                    &trusted_proxies,
+                    op,
+                )
+                .await?;
             }
         }
     }
@@ -238,6 +397,7 @@ async fn run_control_loop<S>(
     mut stream: S,
     mut session: FtpControlSession,
     tls: Option<TlsAcceptor>,
+    trusted_proxies: Arc<CidrSet>,
     local_ip: IpAddr,
 ) -> io::Result<()>
 where
@@ -290,8 +450,15 @@ where
                 write_reply(reader.get_mut(), &reply).await?;
             }
             SessionAction::DataTransfer(op) => {
-                execute_data_transfer(reader.get_mut(), &mut session, &mut pending_pasv, &tls, op)
-                    .await?;
+                execute_data_transfer(
+                    reader.get_mut(),
+                    &mut session,
+                    &mut pending_pasv,
+                    &tls,
+                    &trusted_proxies,
+                    op,
+                )
+                .await?;
             }
         }
     }
@@ -360,6 +527,7 @@ async fn execute_data_transfer<W: AsyncWrite + Unpin>(
     session: &mut FtpControlSession,
     pending_pasv: &mut Option<TcpListener>,
     tls: &Option<TlsAcceptor>,
+    trusted_proxies: &Arc<CidrSet>,
     op: DataTransferOp,
 ) -> io::Result<()> {
     let Some(listener) = pending_pasv.take() else {
@@ -374,8 +542,23 @@ async fn execute_data_transfer<W: AsyncWrite + Unpin>(
         _ => return write_reply(ctrl, &FtpReply::single(425, "Data connection timed out.")).await,
     };
 
+    let (mut data_stream, effective_data_ip) = if trusted_proxies.contains(data_peer.ip()) {
+        match read_proxy_header_from_stream(data_tcp, data_peer.ip(), PROXY_HEADER_TIMEOUT).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                return write_reply(
+                    ctrl,
+                    &FtpReply::single(425, "Invalid PROXY header on data connection."),
+                )
+                .await;
+            }
+        }
+    } else {
+        (PrefixedStream::new(data_tcp, Vec::new()), data_peer.ip())
+    };
+
     // Security invariant: data peer IP MUST match control peer IP (blocks PASV hijacking).
-    if normalize_ip(data_peer.ip()) != normalize_ip(session.peer_ip()) {
+    if normalize_ip(effective_data_ip) != normalize_ip(session.peer_ip()) {
         return write_reply(
             ctrl,
             &FtpReply::single(425, "Data connection peer mismatch."),
@@ -391,7 +574,7 @@ async fn execute_data_transfer<W: AsyncWrite + Unpin>(
             )
             .await;
         };
-        match acceptor.accept(data_tcp).await {
+        match acceptor.accept(data_stream).await {
             Ok(mut tls_data) => {
                 if session.config().ftps.require_tls_session_resumption
                     && tls_data.get_ref().1.handshake_kind() != Some(HandshakeKind::Resumed)
@@ -410,8 +593,7 @@ async fn execute_data_transfer<W: AsyncWrite + Unpin>(
             Err(_) => Err(io::Error::other("TLS handshake failed on data channel")),
         }
     } else {
-        let mut plain_data = data_tcp;
-        run_data_op(&mut plain_data, session, op).await
+        run_data_op(&mut data_stream, session, op).await
     };
 
     match result {

@@ -99,6 +99,8 @@ impl SftpSession {
                     version: SFTP_PROTOCOL_VERSION,
                     extensions: vec![
                         ("posix-rename@openssh.com".to_owned(), "1".to_owned()),
+                        ("hardlink@openssh.com".to_owned(), "1".to_owned()),
+                        ("statvfs@openssh.com".to_owned(), "2".to_owned()),
                         ("fsync@openssh.com".to_owned(), "1".to_owned()),
                         ("limits@openssh.com".to_owned(), "1".to_owned()),
                         ("copy-data".to_owned(), "1".to_owned()),
@@ -478,6 +480,41 @@ impl SftpSession {
                 };
                 match self.vfs.rename(&old_path, &new_path, true) {
                     Ok(()) => status_ok(id),
+                    Err(e) => vfs_err_to_status(id, e),
+                }
+            }
+            "hardlink@openssh.com" => {
+                let mut r = PacketReader::new(payload);
+                let (Ok(old_path), Ok(new_path)) = (r.read_string(), r.read_string()) else {
+                    return status_err(id, StatusCode::BadMessage, "malformed hardlink");
+                };
+                match self.vfs.hardlink(&old_path, &new_path) {
+                    Ok(()) => status_ok(id),
+                    Err(e) => vfs_err_to_status(id, e),
+                }
+            }
+            "statvfs@openssh.com" => {
+                let mut r = PacketReader::new(payload);
+                let Ok(path) = r.read_string() else {
+                    return status_err(id, StatusCode::BadMessage, "malformed statvfs");
+                };
+                match self.vfs.statvfs(&path) {
+                    Ok(Some(st)) => {
+                        let mut out = Vec::with_capacity(88);
+                        write_u64(&mut out, st.f_bsize);
+                        write_u64(&mut out, st.f_frsize);
+                        write_u64(&mut out, st.f_blocks);
+                        write_u64(&mut out, st.f_bfree);
+                        write_u64(&mut out, st.f_bavail);
+                        write_u64(&mut out, st.f_files);
+                        write_u64(&mut out, st.f_ffree);
+                        write_u64(&mut out, st.f_favail);
+                        write_u64(&mut out, st.f_fsid);
+                        write_u64(&mut out, st.f_flag);
+                        write_u64(&mut out, st.f_namemax);
+                        SftpResponse::ExtendedReply { id, payload: out }
+                    }
+                    Ok(None) => status_err(id, StatusCode::OpUnsupported, "statvfs unsupported"),
                     Err(e) => vfs_err_to_status(id, e),
                 }
             }

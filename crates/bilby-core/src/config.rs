@@ -20,6 +20,9 @@ pub struct ServerConfig {
     pub api: ApiConfig,
     /// Optional external shared users TOML file (enables syncing one `users.toml` across a fleet).
     pub users_file: Option<PathBuf>,
+    /// CIDRs of trusted reverse proxies allowed to send HAProxy PROXY Protocol v1/v2 headers.
+    /// Empty by default (PROXY Protocol disabled so untrusted peers cannot spoof client IPs).
+    pub trusted_proxy_cidrs: Vec<String>,
     pub users: Vec<UserConfig>,
 }
 

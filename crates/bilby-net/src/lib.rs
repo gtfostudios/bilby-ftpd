@@ -7,6 +7,8 @@
 
 #[cfg(feature = "cidr")]
 pub mod cidr;
+#[cfg(feature = "proxy")]
+pub mod proxy;
 #[cfg(feature = "ratelimit")]
 pub mod ratelimit;
 #[cfg(feature = "ssrf")]
@@ -16,6 +18,12 @@ pub mod tune;
 
 #[cfg(feature = "cidr")]
 pub use cidr::{escalation_subnet, normalize_ip, parse_ip, CidrSet, IpCidr};
+#[cfg(feature = "proxy")]
+pub use proxy::{
+    parse_proxy_header, ProxyCommand, ProxyError, ProxyHeader, ProxyParseResult, ProxyVersion,
+    MAX_PROXY_V2_HEADER_LEN, PROXY_V1_MAX_LEN, PROXY_V1_PREFIX, PROXY_V2_MIN_HEADER_LEN,
+    PROXY_V2_SIGNATURE,
+};
 #[cfg(feature = "ratelimit")]
 pub use ratelimit::{
     EvasiveConfig, EvasiveShield, GcraInfo, GcraLimiter, RateLimitDecision, SlidingWindowLimiter,

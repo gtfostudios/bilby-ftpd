@@ -11,5 +11,8 @@ bilby-core = { workspace = true }
 cap-std = { workspace = true }
 bilby-sec = { workspace = true, features = ["path", "fs", "hash"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"

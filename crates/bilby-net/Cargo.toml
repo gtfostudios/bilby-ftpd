@@ -12,8 +12,9 @@ name = "bilby_net"
 crate-type = ["rlib"]
 
 [features]
-default = ["cidr", "ssrf", "ratelimit"]
+default = ["cidr", "proxy", "ssrf", "ratelimit"]
 cidr = []
+proxy = []
 ssrf = ["cidr"]
 ratelimit = ["cidr"]
 tune = ["dep:socket2"]

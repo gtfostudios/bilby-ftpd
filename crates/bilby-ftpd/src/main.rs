@@ -165,6 +165,7 @@ pub(crate) async fn run_server(
     ));
     let cfg = Arc::new(cfg);
     let exempt = parse_exempt_cidrs(&cfg.defender.exempt_cidrs)?;
+    let trusted_proxies = Arc::new(parse_trusted_proxy_cidrs(&cfg.trusted_proxy_cidrs)?);
     let defender = Arc::new(Defender::new(DefenderPolicy {
         ban_threshold: cfg.defender.ban_threshold,
         observation_window: Duration::from_secs(cfg.defender.observation_window_secs),
@@ -221,6 +222,7 @@ pub(crate) async fn run_server(
             tls.clone(),
             false,
         )
+        .with_trusted_proxies(Arc::clone(&trusted_proxies))
         .with_active_connections(Arc::clone(&active_connections));
         handles.push(tokio::spawn(async move {
             let _ = ftps.run_on_socket(listener).await;
@@ -245,6 +247,7 @@ pub(crate) async fn run_server(
                 Some(implicit_tls),
                 true,
             )
+            .with_trusted_proxies(Arc::clone(&trusted_proxies))
             .with_active_connections(Arc::clone(&active_connections));
             handles.push(tokio::spawn(async move {
                 let _ = ftps_implicit.run_on_socket(implicit_listener).await;
@@ -259,6 +262,7 @@ pub(crate) async fn run_server(
         eprintln!("bilby-ftpd SFTP v3 listening on {local}");
         let state =
             SftpServerState::new(Arc::clone(&cfg), Arc::clone(&users), Arc::clone(&defender))
+                .with_trusted_proxies(Arc::clone(&trusted_proxies))
                 .with_active_connections(Arc::clone(&active_connections));
         let server = BilbySftpServer::new(state);
         handles.push(tokio::spawn(async move {
@@ -305,6 +309,16 @@ fn parse_exempt_cidrs(entries: &[String]) -> io::Result<CidrSet> {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid defender.exempt_cidrs config: {msg}"),
+        )
+    })
+}
+
+/// Parse configured `trusted_proxy_cidrs` entries into a `CidrSet`, failing fast on invalid input.
+fn parse_trusted_proxy_cidrs(entries: &[String]) -> io::Result<CidrSet> {
+    CidrSet::from_entries(entries).map_err(|msg| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid trusted_proxy_cidrs config: {msg}"),
         )
     })
 }
@@ -517,6 +531,19 @@ mod tests {
         let err = parse_exempt_cidrs(&invalid).expect_err("invalid CIDR must fail fast");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("exempt_cidrs"));
+    }
+
+    #[test]
+    fn parse_trusted_proxy_cidrs_accepts_valid_and_rejects_invalid() {
+        let valid = vec!["127.0.0.1/32".to_owned(), "10.10.0.0/16".to_owned()];
+        let set = parse_trusted_proxy_cidrs(&valid).expect("valid trusted proxy CIDRs");
+        assert!(set.contains("10.10.1.5".parse::<IpAddr>().unwrap()));
+        assert!(!set.contains("198.51.100.1".parse::<IpAddr>().unwrap()));
+
+        let invalid = vec!["bad-proxy-cidr".to_owned()];
+        let err = parse_trusted_proxy_cidrs(&invalid).expect_err("invalid CIDR must fail fast");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("trusted_proxy_cidrs"));
     }
 
     #[test]
