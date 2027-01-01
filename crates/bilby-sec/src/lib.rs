@@ -24,8 +24,9 @@ pub mod token;
 #[cfg(feature = "auth")]
 pub use auth::{
     compute_apr1_md5, compute_digest_ha1, compute_digest_qop_auth_response, hash_passfile_sha1,
-    hash_passfile_sha256, parse_digest_auth_header, verify_passfile_hash, DigestAlgorithm,
-    DigestCredentials, SignedNonceGuard,
+    hash_passfile_sha256, parse_digest_auth_header, sign_jwt_hs256, sign_jwt_hs256_at,
+    verify_jwt_hs256, verify_jwt_hs256_at, verify_passfile_hash, DigestAlgorithm,
+    DigestCredentials, JwtClaims, JwtError, SignedNonceGuard,
 };
 #[cfg(feature = "argon2")]
 pub use auth::{hash_argon2id, verify_argon2id};

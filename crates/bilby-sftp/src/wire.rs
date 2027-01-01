@@ -1,5 +1,5 @@
 //! Clean-room SFTP v3 (`draft-ietf-secsh-filexfer-02`) binary wire codec.
-//! Strictly enforces `MAX_PACKET_LEN` (256 KiB) and bounds-checked decoding with zero `unsafe`.
+//! Strictly enforces `MAX_PACKET_LEN` (512 KiB) and bounds-checked decoding with zero `unsafe`.
 
 #![forbid(unsafe_code)]
 
@@ -8,8 +8,8 @@ use std::fmt;
 /// SFTP wire protocol version implemented by default (`draft-ietf-secsh-filexfer-02`).
 pub const SFTP_PROTOCOL_VERSION: u32 = 3;
 
-/// Maximum SFTP packet payload length (512 KiB — accommodates 255 KiB pipelined `wcp --sftp`
-/// and `wallaby-rd` chunks with full packet framing headroom while bounding memory).
+/// Maximum SFTP packet payload length (512 KiB — accommodates 255 KiB pipelined SFTP
+/// chunks with full packet framing headroom while bounding memory).
 pub const MAX_PACKET_LEN: usize = 512 * 1024;
 /// Maximum single READ/WRITE chunk length advertised via `limits@openssh.com` (255 KiB).
 pub const MAX_IO_LEN: u64 = 255 * 1024;

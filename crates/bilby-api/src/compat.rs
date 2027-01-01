@@ -77,12 +77,15 @@ pub(crate) fn dispatch_legacy_v2(
                 json!({"error": "unauthorized"}).to_string(),
             );
         }
+        let (token, expires_at) = state.mint_token_with_expiry();
         return (
             200,
             "application/json",
             json!({
-                "access_token": state.mint_token(),
-                "token_type": "Bearer"
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": crate::DEFAULT_TOKEN_TTL_SECS,
+                "expires_at": expires_at,
             })
             .to_string(),
         );
@@ -343,6 +346,7 @@ pub(crate) fn upsert_user_from_json(
         permissions: root_perms,
         allowed_cidrs: payload.filters.allowed_ip,
         denied_cidrs: vec![],
+        acl_rules: Vec::new(),
         virtual_folders: vfs,
         quota: Default::default(),
     };

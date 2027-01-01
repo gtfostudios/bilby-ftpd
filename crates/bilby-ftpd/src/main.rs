@@ -10,7 +10,9 @@ mod win_service;
 
 use std::env;
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +25,7 @@ use bilby_core::migrate::{
 use bilby_core::store::UserDirectory;
 use bilby_defender::{Defender, DefenderPolicy};
 use bilby_ftp::server::{load_tls_acceptor, BilbyFtpsServer};
+use bilby_net::cidr::CidrSet;
 use bilby_sftp::server::{BilbySftpServer, SftpServerState};
 use bilby_sec::fs::atomic_write_file;
 use tokio::net::TcpListener;
@@ -161,13 +164,15 @@ pub(crate) async fn run_server(
         cfg.users_file.clone(),
     ));
     let cfg = Arc::new(cfg);
+    let exempt = parse_exempt_cidrs(&cfg.defender.exempt_cidrs)?;
     let defender = Arc::new(Defender::new(DefenderPolicy {
         ban_threshold: cfg.defender.ban_threshold,
         observation_window: Duration::from_secs(cfg.defender.observation_window_secs),
         base_ban_duration: Duration::from_secs(cfg.defender.ban_duration_secs),
         max_tracked_ips: cfg.defender.max_tracked_ips,
-        ..Default::default()
+        exempt,
     }));
+    let active_connections = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
 
@@ -177,7 +182,7 @@ pub(crate) async fn run_server(
         let local = listener.local_addr()?;
         eprintln!("bilby-ftpd admin API + /metrics listening on http://{local}");
         let (admin_user, admin_pass, token_secret) = load_api_credentials();
-        let api_state = AdminApiState::new(
+        let mut api_state = AdminApiState::new(
             Arc::clone(&cfg),
             Arc::clone(&users),
             Arc::clone(&defender),
@@ -185,12 +190,13 @@ pub(crate) async fn run_server(
             admin_pass,
             token_secret,
         );
+        api_state.active_connections = Arc::clone(&active_connections);
         handles.push(tokio::spawn(async move {
             let _ = run_admin_api(listener, api_state).await;
         }));
     }
 
-    // 2. Optional FTPS (Explicit TLS 1.3 via rustls) listener
+    // 2. Optional FTPS (Explicit TLS 1.3 via rustls + optional Implicit TLS port) listeners
     if cfg.ftps.enabled {
         let tls = if cfg.ftps.tls_cert_path.exists() && cfg.ftps.tls_key_path.exists() {
             Some(load_tls_acceptor(
@@ -212,12 +218,38 @@ pub(crate) async fn run_server(
             Arc::clone(&cfg),
             Arc::clone(&users),
             Arc::clone(&defender),
-            tls,
+            tls.clone(),
             false,
-        );
+        )
+        .with_active_connections(Arc::clone(&active_connections));
         handles.push(tokio::spawn(async move {
             let _ = ftps.run_on_socket(listener).await;
         }));
+
+        if let Some(implicit_port) = cfg.ftps.implicit_tls_port {
+            let Some(implicit_tls) = tls else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ftps.implicit_tls_port requires valid TLS certificate and key files",
+                )
+                .into());
+            };
+            let implicit_addr = implicit_ftps_bind_addr(&cfg.ftps.bind_addr, implicit_port)?;
+            let implicit_listener = bind_tuned_tokio_listener(&implicit_addr.to_string())?;
+            let implicit_local = implicit_listener.local_addr()?;
+            eprintln!("bilby-ftpd FTPS (implicit TLS) listening on {implicit_local}");
+            let ftps_implicit = BilbyFtpsServer::new(
+                Arc::clone(&cfg),
+                Arc::clone(&users),
+                Arc::clone(&defender),
+                Some(implicit_tls),
+                true,
+            )
+            .with_active_connections(Arc::clone(&active_connections));
+            handles.push(tokio::spawn(async move {
+                let _ = ftps_implicit.run_on_socket(implicit_listener).await;
+            }));
+        }
     }
 
     // 3. Primary SFTP v3 (+ OpenSSH extensions) listener
@@ -226,7 +258,8 @@ pub(crate) async fn run_server(
         let local = listener.local_addr()?;
         eprintln!("bilby-ftpd SFTP v3 listening on {local}");
         let state =
-            SftpServerState::new(Arc::clone(&cfg), Arc::clone(&users), Arc::clone(&defender));
+            SftpServerState::new(Arc::clone(&cfg), Arc::clone(&users), Arc::clone(&defender))
+                .with_active_connections(Arc::clone(&active_connections));
         let server = BilbySftpServer::new(state);
         handles.push(tokio::spawn(async move {
             let _ = server.run_on_socket(listener).await;
@@ -266,10 +299,31 @@ pub(crate) async fn run_server(
     Ok(())
 }
 
+/// Parse configured `defender.exempt_cidrs` entries into a `CidrSet`, failing fast on invalid input.
+fn parse_exempt_cidrs(entries: &[String]) -> io::Result<CidrSet> {
+    CidrSet::from_entries(entries).map_err(|msg| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid defender.exempt_cidrs config: {msg}"),
+        )
+    })
+}
+
+/// Derive the implicit-FTPS listen address from `ftps.bind_addr`'s IP and `implicit_tls_port`.
+fn implicit_ftps_bind_addr(bind_addr: &str, port: u16) -> io::Result<SocketAddr> {
+    let base: SocketAddr = bind_addr.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid ftps.bind_addr '{bind_addr}': {e}"),
+        )
+    })?;
+    Ok(SocketAddr::new(base.ip(), port))
+}
+
 /// Bind a pre-tuned TCP listener (`SO_REUSEADDR` + `TCP_NODELAY` + 4 MiB kernel socket buffers)
 /// via `bilby-net::tune` and convert it into a Tokio `TcpListener`.
 fn bind_tuned_tokio_listener(bind_addr: &str) -> io::Result<TcpListener> {
-    let addr: std::net::SocketAddr = bind_addr.parse().map_err(io::Error::other)?;
+    let addr: SocketAddr = bind_addr.parse().map_err(io::Error::other)?;
     let std_listener = bilby_net::tune::bind_tuned_listener(addr, 4 * 1024 * 1024, 1024)?;
     std_listener.set_nonblocking(true)?;
     TcpListener::from_std(std_listener)
@@ -445,4 +499,36 @@ fn run_migrate_cli(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn parse_exempt_cidrs_accepts_valid_and_rejects_invalid() {
+        let valid = vec!["127.0.0.1/8".to_owned(), "10.0.0.0/24".to_owned(), "::1/128".to_owned()];
+        let set = parse_exempt_cidrs(&valid).expect("valid CIDRs should parse");
+        assert!(set.contains("10.0.0.42".parse::<IpAddr>().unwrap()));
+        assert!(!set.contains("203.0.113.1".parse::<IpAddr>().unwrap()));
+
+        let invalid = vec!["127.0.0.1/8".to_owned(), "not-a-cidr/99".to_owned()];
+        let err = parse_exempt_cidrs(&invalid).expect_err("invalid CIDR must fail fast");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("exempt_cidrs"));
+    }
+
+    #[test]
+    fn implicit_ftps_bind_addr_replaces_port() {
+        assert_eq!(
+            implicit_ftps_bind_addr("0.0.0.0:2121", 990).unwrap(),
+            "0.0.0.0:990".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            implicit_ftps_bind_addr("[::1]:2121", 9990).unwrap(),
+            "[::1]:9990".parse::<SocketAddr>().unwrap()
+        );
+        assert!(implicit_ftps_bind_addr("not-an-addr", 990).is_err());
+    }
 }

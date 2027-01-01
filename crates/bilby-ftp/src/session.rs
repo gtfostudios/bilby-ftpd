@@ -11,7 +11,7 @@ use bilby_core::acl::Permissions;
 use bilby_core::auth::verify_password;
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
-use bilby_defender::{is_safe_active_data_target, Defender};
+use bilby_defender::{is_safe_active_data_target, BandwidthLimiter, Defender};
 use bilby_vfs::{QuotaTracker, VfsError, VirtualFs, VirtualMount};
 use bilby_sec::hash::HashAlgorithm;
 
@@ -66,6 +66,8 @@ pub struct FtpControlSession {
     data_prot: DataProtection,
     pending_user: Option<String>,
     authed_user: Option<UserConfig>,
+    upload_limiter: Option<BandwidthLimiter>,
+    download_limiter: Option<BandwidthLimiter>,
     vfs: Option<VirtualFs>,
     cwd: String,
     rename_from: Option<String>,
@@ -97,6 +99,8 @@ impl FtpControlSession {
             },
             pending_user: None,
             authed_user: None,
+            upload_limiter: None,
+            download_limiter: None,
             vfs: None,
             cwd: "/".to_owned(),
             rename_from: None,
@@ -123,6 +127,26 @@ impl FtpControlSession {
     #[must_use]
     pub const fn peer_ip(&self) -> IpAddr {
         self.peer_ip
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn authed_username(&self) -> Option<&str> {
+        self.authed_user.as_ref().map(|u| u.username.as_str())
+    }
+
+    #[must_use]
+    pub fn upload_limiter(&self) -> Option<&BandwidthLimiter> {
+        self.upload_limiter.as_ref()
+    }
+
+    #[must_use]
+    pub fn download_limiter(&self) -> Option<&BandwidthLimiter> {
+        self.download_limiter.as_ref()
     }
 
     #[must_use]
@@ -245,6 +269,8 @@ impl FtpControlSession {
                 }
                 self.pending_user = Some(username);
                 self.authed_user = None;
+                self.upload_limiter = None;
+                self.download_limiter = None;
                 self.vfs = None;
                 SessionAction::Reply(FtpReply::single(331, "Please specify the password."))
             }
@@ -252,6 +278,8 @@ impl FtpControlSession {
             FtpCommand::Rein => {
                 self.pending_user = None;
                 self.authed_user = None;
+                self.upload_limiter = None;
+                self.download_limiter = None;
                 self.vfs = None;
                 self.cwd = "/".to_owned();
                 self.rename_from = None;
@@ -299,6 +327,9 @@ impl FtpControlSession {
         if let Some(user) = self.users.get_user(&username) {
             if verify_password(&user, self.peer_ip, password).is_ok() {
                 if let Ok(vfs) = build_vfs_for_user(&user) {
+                    self.upload_limiter = build_bandwidth_limiter(user.quota.upload_bandwidth_kbps);
+                    self.download_limiter =
+                        build_bandwidth_limiter(user.quota.download_bandwidth_kbps);
                     self.authed_user = Some(user);
                     self.vfs = Some(vfs);
                     self.cwd = "/".to_owned();
@@ -569,6 +600,17 @@ impl FtpControlSession {
     }
 }
 
+/// Build a per-user `BandwidthLimiter` from a KiB/s limit (`0` = unlimited).
+/// Burst is floored at 64 KiB so a single streaming chunk never deadlocks the GCRA bucket.
+fn build_bandwidth_limiter(kbps: u32) -> Option<BandwidthLimiter> {
+    if kbps == 0 {
+        return None;
+    }
+    let bytes_per_sec = u64::from(kbps).saturating_mul(1024);
+    let burst_bytes = (bytes_per_sec.min(u64::from(u32::MAX)) as u32).max(64 * 1024);
+    Some(BandwidthLimiter::new(bytes_per_sec, burst_bytes, 64))
+}
+
 fn build_vfs_for_user(user: &UserConfig) -> std::io::Result<VirtualFs> {
     let base_perms = Permissions::from_tokens(user.permissions.iter().map(String::as_str));
     let mut mounts = Vec::with_capacity(user.virtual_folders.len());
@@ -580,8 +622,9 @@ fn build_vfs_for_user(user: &UserConfig) -> std::io::Result<VirtualFs> {
             perms,
         )?);
     }
+    let acl_rules = user.compile_acl_rules()?;
     let quota = QuotaTracker::new(user.quota.clone(), 0, 0);
-    VirtualFs::new(&user.home_dir, base_perms, mounts, vec![], quota)
+    VirtualFs::new(&user.home_dir, base_perms, mounts, acl_rules, quota)
 }
 
 fn vfs_err_to_reply(err: VfsError) -> FtpReply {

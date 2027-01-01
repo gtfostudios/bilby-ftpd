@@ -12,7 +12,7 @@
 - [x] Graduate multi-cell `GcraLimiter::check_n` byte-rate throttler into `bilby-net` + `AsciiRegex` re-export in `bilby-math`
 - [x] Implement `bilby-vfs`: confined path jail, virtual folders, per-path `O(n)` ACLs, quotas, atomic uploads, streaming checksums
 - [x] Implement `bilby-defender`: OOM-bounded adaptive ban engine (IPv4-mapped IPv6 normalized, exponential backoff), `BandwidthLimiter`, and FTP-bounce/SSRF guard
-- [ ] Graduate Argon2id password verifier + JWT HS256 into `bilby-sec` (for Phase 4 API / modern password hashes)
+- [x] Graduate Argon2id password verifier + JWT HS256 into `bilby-sec` (for Phase 4 API / modern password hashes)
 
 ## Phase 2 — SFTP v3 Engine
 - [x] Implement `bilby-sftp::wire` bounded SFTP v3 (`draft-ietf-secsh-filexfer-02`) binary codec (`MAX_PACKET_LEN = 256 KiB`)

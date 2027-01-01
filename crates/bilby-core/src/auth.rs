@@ -135,6 +135,7 @@ mod tests {
             allowed_cidrs: vec!["10.0.0.0/8".to_owned()],
             denied_cidrs: vec!["10.0.0.99/32".to_owned()],
             virtual_folders: vec![],
+            acl_rules: vec![],
             quota: Default::default(),
         }
     }

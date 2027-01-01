@@ -17,7 +17,7 @@ bilby-core = { workspace = true }
 bilby-defender = { workspace = true }
 bilby-ftp = { workspace = true }
 bilby-sftp = { workspace = true }
-bilby-net = { workspace = true, features = ["tune"] }
+bilby-net = { workspace = true, features = ["cidr", "tune"] }
 bilby-sec = { workspace = true, features = ["fs", "token"] }
 rand = { workspace = true }
 serde_json = { workspace = true }

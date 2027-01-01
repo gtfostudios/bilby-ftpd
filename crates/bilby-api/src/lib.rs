@@ -9,18 +9,22 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
 use bilby_defender::Defender;
+use bilby_sec::auth::{sign_jwt_hs256_at, verify_jwt_hs256};
 use bilby_sec::ct::ct_eq_str;
-use bilby_sec::hash::hmac_sha256_hex;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Default local loopback bind address for the admin API.
 pub const DEFAULT_ADMIN_BIND: &str = "127.0.0.1:8090";
+
+/// Default lifetime in seconds for minted admin API HS256 JWT bearer tokens.
+pub const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
 
 const MAX_HTTP_REQ_BYTES: usize = 64 * 1024;
 const INIT_HTTP_BUF_BYTES: usize = 4 * 1024;
@@ -58,12 +62,30 @@ impl AdminApiState {
         }
     }
 
+    /// Returns a cloned handle to the shared live connection counter.
+    #[must_use]
+    pub fn active_connections(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_connections)
+    }
+
     #[must_use]
     pub fn mint_token(&self) -> String {
-        hmac_sha256_hex(
+        self.mint_token_with_expiry().0
+    }
+
+    #[must_use]
+    pub(crate) fn mint_token_with_expiry(&self) -> (String, u64) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let token = sign_jwt_hs256_at(
             self.admin_token_secret.as_bytes(),
-            self.admin_basic_user.as_bytes(),
-        )
+            &self.admin_basic_user,
+            now,
+            DEFAULT_TOKEN_TTL_SECS,
+        );
+        (token, now.saturating_add(DEFAULT_TOKEN_TTL_SECS))
     }
 
     pub(crate) fn verify_bearer(&self, auth_header: Option<&str>) -> bool {
@@ -73,7 +95,8 @@ impl AdminApiState {
         let Some(token) = raw.strip_prefix("Bearer ") else {
             return false;
         };
-        ct_eq_str(token.trim(), &self.mint_token())
+        verify_jwt_hs256(self.admin_token_secret.as_bytes(), token.trim())
+            .is_ok_and(|claims| ct_eq_str(&claims.sub, &self.admin_basic_user))
     }
 
     pub(crate) fn verify_basic(&self, auth_header: Option<&str>) -> bool {
@@ -142,12 +165,15 @@ impl AdminApiState {
                     json!({"error": "unauthorized"}).to_string(),
                 );
             }
+            let (token, expires_at) = self.mint_token_with_expiry();
             return (
                 200,
                 "application/json",
                 json!({
-                    "access_token": self.mint_token(),
-                    "token_type": "Bearer"
+                    "access_token": token,
+                    "token_type": "Bearer",
+                    "expires_in": DEFAULT_TOKEN_TTL_SECS,
+                    "expires_at": expires_at,
                 })
                 .to_string(),
             );
@@ -473,7 +499,11 @@ mod tests {
             api.dispatch("GET", "/api/v2/token", Some("Basic YWRtaW46c2VjcmV0"), "");
         assert_eq!(code, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let bearer = format!("Bearer {}", parsed["access_token"].as_str().unwrap());
+        let token_str = parsed["access_token"].as_str().unwrap();
+        assert_eq!(token_str.split('.').count(), 3);
+        assert_eq!(parsed["expires_in"], DEFAULT_TOKEN_TTL_SECS);
+        assert!(parsed["expires_at"].as_u64().unwrap() > 0);
+        let bearer = format!("Bearer {token_str}");
 
         // Virtual folder + user CRUD via legacy /api/v2 compatibility layer
         let (code, _, _) = api.dispatch(
@@ -564,5 +594,76 @@ mod tests {
         let bearer = format!("Bearer {}", api.mint_token());
         assert_eq!(api.dispatch("GET", "/api/v2/status", Some(&bearer), "").0, 404);
         assert_eq!(api.dispatch("GET", "/api/v1/status", Some(&bearer), "").0, 200);
+    }
+
+    #[test]
+    fn jwt_expiry_wrong_secret_and_v1_token_endpoint_work() {
+        let api = AdminApiState::new(
+            Arc::new(ServerConfig::default()),
+            Arc::new(UserDirectory::default()),
+            Arc::new(Defender::new(DefenderPolicy::default())),
+            "admin",
+            "secret",
+            "signing-key",
+        );
+
+        let (code, _, body) =
+            api.dispatch("GET", "/api/v1/token", Some("Basic YWRtaW46c2VjcmV0"), "");
+        assert_eq!(code, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let token = parsed["access_token"].as_str().unwrap();
+        assert_eq!(token.split('.').count(), 3);
+        assert_eq!(parsed["token_type"], "Bearer");
+        assert_eq!(parsed["expires_in"], DEFAULT_TOKEN_TTL_SECS);
+        assert!(parsed["expires_at"].as_u64().unwrap() > 0);
+        assert_eq!(
+            api.dispatch("GET", "/api/v1/status", Some(&format!("Bearer {token}")), "")
+                .0,
+            200
+        );
+
+        // Expired JWT rejected
+        let expired = sign_jwt_hs256_at(b"signing-key", "admin", 1_000, 60);
+        assert_eq!(
+            api.dispatch(
+                "GET",
+                "/api/v1/status",
+                Some(&format!("Bearer {expired}")),
+                ""
+            )
+            .0,
+            401
+        );
+
+        // JWT signed with wrong secret rejected
+        let wrong = sign_jwt_hs256_at(b"other-key", "admin", 1_700_000_000, 3_600);
+        assert_eq!(
+            api.dispatch(
+                "GET",
+                "/api/v1/status",
+                Some(&format!("Bearer {wrong}")),
+                ""
+            )
+            .0,
+            401
+        );
+
+        // Wrong subject rejected even if signed with correct secret
+        let wrong_sub = bilby_sec::auth::sign_jwt_hs256(b"signing-key", "mallory", 3_600);
+        assert_eq!(
+            api.dispatch(
+                "GET",
+                "/api/v1/status",
+                Some(&format!("Bearer {wrong_sub}")),
+                ""
+            )
+            .0,
+            401
+        );
+
+        // active_connections() returns a handle sharing the same AtomicUsize
+        let c = api.active_connections();
+        c.store(7, Ordering::Relaxed);
+        assert_eq!(api.active_connections.load(Ordering::Relaxed), 7);
     }
 }

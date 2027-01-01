@@ -2,6 +2,7 @@
 //! - Constant-time passfile hash verification & generation (`$apr1$`, `{SHA}`, `{SHA256}`, legacy DES `crypt(3)`)
 //! - RFC 7616 HTTP Digest (`MD5` & `SHA-256`) header parsing, `HA1`/response calculation,
 //!   ephemeral HMAC-SHA256 signed nonces (`300s` TTL), and bounded `(nonce, nc)` anti-replay guard.
+//! - Clean-room RFC 7519 JWT HS256 signing & constant-time verification (zero extra crates).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -495,9 +496,656 @@ pub fn verify_argon2id(password: &str, phc_hash: &str) -> bool {
         .is_ok()
 }
 
+const MAX_JWT_BYTES: usize = 8_192;
+const MAX_JSON_DEPTH: usize = 16;
+const JWT_HEADER_HS256: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
+
+/// Standard claims verified from an RFC 7519 HS256 JWT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtClaims {
+    pub sub: String,
+    pub iat: u64,
+    pub exp: u64,
+}
+
+/// Failure reasons returned by [`verify_jwt_hs256`] and [`verify_jwt_hs256_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JwtError {
+    /// Token structure is not 3 non-empty dot-separated segments or exceeds size limits.
+    MalformedToken,
+    /// Segment failed unpadded base64url decoding or signature length was not 32 bytes.
+    InvalidEncoding,
+    /// Header or payload JSON is invalid, exceeds nesting limits, or misses required claims.
+    InvalidJson,
+    /// Header `alg` is missing or not `"HS256"` (e.g. `"none"`).
+    UnsupportedAlgorithm,
+    /// HMAC-SHA256 signature failed constant-time verification.
+    InvalidSignature,
+    /// Token expiration (`exp`) is at or before the current Unix timestamp.
+    Expired,
+}
+
+impl std::fmt::Display for JwtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MalformedToken => f.write_str("malformed JWT structure"),
+            Self::InvalidEncoding => f.write_str("invalid JWT base64url encoding"),
+            Self::InvalidJson => f.write_str("invalid JWT JSON"),
+            Self::UnsupportedAlgorithm => f.write_str("unsupported JWT algorithm"),
+            Self::InvalidSignature => f.write_str("invalid JWT signature"),
+            Self::Expired => f.write_str("JWT has expired"),
+        }
+    }
+}
+
+impl std::error::Error for JwtError {}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Signs a compact RFC 7519 HS256 JWT with `sub`, current Unix `iat`, and `exp = iat + ttl_secs`.
+#[must_use]
+pub fn sign_jwt_hs256(secret: &[u8], sub: &str, ttl_secs: u64) -> String {
+    sign_jwt_hs256_at(secret, sub, unix_now_secs(), ttl_secs)
+}
+
+/// Deterministic HS256 JWT signer using caller-supplied `iat` (Unix seconds).
+#[must_use]
+pub fn sign_jwt_hs256_at(secret: &[u8], sub: &str, iat: u64, ttl_secs: u64) -> String {
+    let exp = iat.saturating_add(ttl_secs);
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header_b64 = b64.encode(JWT_HEADER_HS256);
+
+    let mut payload = String::with_capacity(sub.len() + 48);
+    payload.push_str(r#"{"sub":""#);
+    push_json_escaped(&mut payload, sub);
+    payload.push_str(r#"","iat":"#);
+    payload.push_str(&iat.to_string());
+    payload.push_str(r#","exp":"#);
+    payload.push_str(&exp.to_string());
+    payload.push('}');
+
+    let payload_b64 = b64.encode(payload.as_bytes());
+    let mut token = String::with_capacity(header_b64.len() + 1 + payload_b64.len() + 1 + 43);
+    token.push_str(&header_b64);
+    token.push('.');
+    token.push_str(&payload_b64);
+    let mac = hmac_sha256(secret, token.as_bytes());
+    token.push('.');
+    token.push_str(&b64.encode(mac));
+    token
+}
+
+/// Verifies a compact RFC 7519 HS256 JWT against `secret` and the current Unix timestamp.
+///
+/// # Errors
+/// Returns [`JwtError`] if the token is malformed, uses an unsupported algorithm (including
+/// `"none"`), fails constant-time HMAC-SHA256 verification, has invalid JSON/claims, or is expired.
+pub fn verify_jwt_hs256(secret: &[u8], token: &str) -> Result<JwtClaims, JwtError> {
+    verify_jwt_hs256_at(secret, token, unix_now_secs())
+}
+
+/// Deterministic HS256 JWT verifier checking `now < exp`.
+///
+/// # Errors
+/// Returns [`JwtError`] on any structural, encoding, algorithm, signature, JSON, or expiry error.
+pub fn verify_jwt_hs256_at(secret: &[u8], token: &str, now: u64) -> Result<JwtClaims, JwtError> {
+    // 1. Validate compact 3-segment structure and size bound.
+    if token.is_empty() || token.len() > MAX_JWT_BYTES {
+        return Err(JwtError::MalformedToken);
+    }
+    let dot1 = token.find('.').ok_or(JwtError::MalformedToken)?;
+    let rest = &token[dot1 + 1..];
+    let dot2_rel = rest.find('.').ok_or(JwtError::MalformedToken)?;
+    let dot2 = dot1 + 1 + dot2_rel;
+    if token[dot2 + 1..].contains('.') {
+        return Err(JwtError::MalformedToken);
+    }
+    let header_b64 = &token[..dot1];
+    let payload_b64 = &token[dot1 + 1..dot2];
+    let sig_b64 = &token[dot2 + 1..];
+    if header_b64.is_empty() || payload_b64.is_empty() || sig_b64.is_empty() {
+        return Err(JwtError::MalformedToken);
+    }
+    if header_b64.contains('=') || payload_b64.contains('=') || sig_b64.contains('=') {
+        return Err(JwtError::InvalidEncoding);
+    }
+
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    // 2. Decode header and strictly enforce HS256 (reject "none" and mismatched algorithms).
+    let header_bytes = b64
+        .decode(header_b64.as_bytes())
+        .map_err(|_| JwtError::InvalidEncoding)?;
+    let header_str = std::str::from_utf8(&header_bytes).map_err(|_| JwtError::InvalidJson)?;
+    verify_jwt_header_json(header_str)?;
+
+    // 3. Verify HMAC-SHA256 signature in constant time before trusting payload claims.
+    let sig_bytes = b64
+        .decode(sig_b64.as_bytes())
+        .map_err(|_| JwtError::InvalidEncoding)?;
+    if sig_bytes.len() != 32 {
+        return Err(JwtError::InvalidEncoding);
+    }
+    let expected = hmac_sha256(secret, &token.as_bytes()[..dot2]);
+    if !ct_eq(&expected, &sig_bytes) {
+        return Err(JwtError::InvalidSignature);
+    }
+
+    // 4. Decode payload, extract required claims, and enforce expiration.
+    let payload_bytes = b64
+        .decode(payload_b64.as_bytes())
+        .map_err(|_| JwtError::InvalidEncoding)?;
+    let payload_str = std::str::from_utf8(&payload_bytes).map_err(|_| JwtError::InvalidJson)?;
+    let claims = parse_jwt_claims_json(payload_str)?;
+    if now >= claims.exp {
+        return Err(JwtError::Expired);
+    }
+    Ok(claims)
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\x08' => out.push_str(r"\b"),
+            '\x0c' => out.push_str(r"\f"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!(r"\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn verify_jwt_header_json(input: &str) -> Result<(), JwtError> {
+    let mut parser = JsonCursor::new(input);
+    let mut alg: Option<String> = None;
+    let mut typ_seen = false;
+    parser.parse_object(|key, p| match key.as_str() {
+        "alg" => {
+            if alg.is_some() {
+                return Err(JwtError::InvalidJson);
+            }
+            alg = Some(p.parse_string()?);
+            Ok(())
+        }
+        "typ" => {
+            if typ_seen {
+                return Err(JwtError::InvalidJson);
+            }
+            typ_seen = true;
+            let typ = p.parse_string()?;
+            if !typ.eq_ignore_ascii_case("JWT") {
+                return Err(JwtError::InvalidJson);
+            }
+            Ok(())
+        }
+        _ => p.skip_value(1),
+    })?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(JwtError::InvalidJson);
+    }
+    match alg.as_deref() {
+        Some("HS256") => Ok(()),
+        _ => Err(JwtError::UnsupportedAlgorithm),
+    }
+}
+
+fn parse_jwt_claims_json(input: &str) -> Result<JwtClaims, JwtError> {
+    let mut parser = JsonCursor::new(input);
+    let mut sub: Option<String> = None;
+    let mut iat: Option<u64> = None;
+    let mut exp: Option<u64> = None;
+    parser.parse_object(|key, p| match key.as_str() {
+        "sub" => {
+            if sub.is_some() {
+                return Err(JwtError::InvalidJson);
+            }
+            sub = Some(p.parse_string()?);
+            Ok(())
+        }
+        "iat" => {
+            if iat.is_some() {
+                return Err(JwtError::InvalidJson);
+            }
+            iat = Some(p.parse_u64()?);
+            Ok(())
+        }
+        "exp" => {
+            if exp.is_some() {
+                return Err(JwtError::InvalidJson);
+            }
+            exp = Some(p.parse_u64()?);
+            Ok(())
+        }
+        _ => p.skip_value(1),
+    })?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return Err(JwtError::InvalidJson);
+    }
+    Ok(JwtClaims {
+        sub: sub.ok_or(JwtError::InvalidJson)?,
+        iat: iat.ok_or(JwtError::InvalidJson)?,
+        exp: exp.ok_or(JwtError::InvalidJson)?,
+    })
+}
+
+/// Minimal RFC 8259 JSON cursor for zero-dep JWT header/claim parsing.
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), JwtError> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(JwtError::InvalidJson)
+        }
+    }
+
+    fn parse_object<F>(&mut self, mut on_entry: F) -> Result<(), JwtError>
+    where
+        F: FnMut(String, &mut Self) -> Result<(), JwtError>,
+    {
+        self.skip_ws();
+        self.expect(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            self.skip_ws();
+            on_entry(key, self)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(JwtError::InvalidJson),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, JwtError> {
+        self.skip_ws();
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(JwtError::InvalidJson);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or(JwtError::InvalidJson)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(br"\u") {
+                                return Err(JwtError::InvalidJson);
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(JwtError::InvalidJson);
+                            }
+                            let combined = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10)
+                                    | (u32::from(low) - 0xDC00));
+                            char::from_u32(combined).ok_or(JwtError::InvalidJson)?
+                        } else {
+                            char::from_u32(u32::from(code)).ok_or(JwtError::InvalidJson)?
+                        };
+                        out.push(ch);
+                    }
+                    _ => return Err(JwtError::InvalidJson),
+                }
+            } else {
+                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| JwtError::InvalidJson)?;
+                let ch = s.chars().next().ok_or(JwtError::InvalidJson)?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(JwtError::InvalidJson)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JwtError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or(JwtError::InvalidJson)?;
+        let s = std::str::from_utf8(slice).map_err(|_| JwtError::InvalidJson)?;
+        let val = u16::from_str_radix(s, 16).map_err(|_| JwtError::InvalidJson)?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, JwtError> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(JwtError::InvalidJson);
+            }
+            return Ok(0);
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(JwtError::InvalidJson);
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| JwtError::InvalidJson)?;
+        s.parse::<u64>().map_err(|_| JwtError::InvalidJson)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), JwtError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(JwtError::InvalidJson);
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(JwtError::InvalidJson),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(JwtError::InvalidJson),
+                    }
+                }
+            }
+            Some(b't') => self.expect_bytes(b"true"),
+            Some(b'f') => self.expect_bytes(b"false"),
+            Some(b'n') => self.expect_bytes(b"null"),
+            Some(b'-') | Some(b'0'..=b'9') => self.skip_number(),
+            _ => Err(JwtError::InvalidJson),
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), JwtError> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(JwtError::InvalidJson)
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), JwtError> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        if self.peek() == Some(b'0') {
+            self.pos += 1;
+        } else {
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if self.pos == start {
+            return Err(JwtError::InvalidJson);
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(JwtError::InvalidJson);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(JwtError::InvalidJson);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jwt_hs256_round_trip_and_rejections() {
+        let secret = b"super-secret-signing-key-32bytes";
+        let iat = 1_700_000_000;
+        let ttl = 3600;
+        let token = sign_jwt_hs256_at(secret, "admin\"user\\1", iat, ttl);
+
+        // Valid token before expiry
+        let claims = verify_jwt_hs256_at(secret, &token, iat + 10).unwrap();
+        assert_eq!(claims.sub, "admin\"user\\1");
+        assert_eq!(claims.iat, iat);
+        assert_eq!(claims.exp, iat + ttl);
+
+        // Wrong secret rejected
+        assert_eq!(
+            verify_jwt_hs256_at(b"wrong-secret", &token, iat + 10),
+            Err(JwtError::InvalidSignature)
+        );
+
+        // Expired token rejected (at exp and after exp)
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &token, iat + ttl),
+            Err(JwtError::Expired)
+        );
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &token, iat + ttl + 1),
+            Err(JwtError::Expired)
+        );
+
+        // Tampered payload rejected
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut parts = token.split('.');
+        let h = parts.next().unwrap();
+        let _p = parts.next().unwrap();
+        let s = parts.next().unwrap();
+        let forged_payload = b64.encode(br#"{"sub":"root","iat":1700000000,"exp":1700003600}"#);
+        let tampered_payload = format!("{h}.{forged_payload}.{s}");
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &tampered_payload, iat + 10),
+            Err(JwtError::InvalidSignature)
+        );
+
+        // Tampered signature rejected
+        let mut sig_bytes = b64.decode(s).unwrap();
+        sig_bytes[0] ^= 0x01;
+        let tampered_sig = format!("{h}.{_p}.{}", b64.encode(sig_bytes));
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &tampered_sig, iat + 10),
+            Err(JwtError::InvalidSignature)
+        );
+
+        // alg: "none" rejected even with valid-looking HMAC
+        let none_header = b64.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let none_sig_input = format!("{none_header}.{_p}");
+        let none_mac = b64.encode(hmac_sha256(secret, none_sig_input.as_bytes()));
+        let none_token = format!("{none_sig_input}.{none_mac}");
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &none_token, iat + 10),
+            Err(JwtError::UnsupportedAlgorithm)
+        );
+
+        // Mismatched alg rejected
+        let hs512_header = b64.encode(br#"{"alg":"HS512","typ":"JWT"}"#);
+        let hs512_token = format!("{hs512_header}.{_p}.{s}");
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &hs512_token, iat + 10),
+            Err(JwtError::UnsupportedAlgorithm)
+        );
+
+        // Malformed structure and base64 padding rejected
+        assert_eq!(
+            verify_jwt_hs256_at(secret, "not-a-jwt", iat),
+            Err(JwtError::MalformedToken)
+        );
+        assert_eq!(
+            verify_jwt_hs256_at(secret, "a.b.c.d", iat),
+            Err(JwtError::MalformedToken)
+        );
+        assert_eq!(
+            verify_jwt_hs256_at(secret, "a..c", iat),
+            Err(JwtError::MalformedToken)
+        );
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &format!("{h}.{_p}.{s}="), iat),
+            Err(JwtError::InvalidEncoding)
+        );
+        assert_eq!(
+            verify_jwt_hs256_at(secret, "!!!.!!!.!!!", iat),
+            Err(JwtError::InvalidEncoding)
+        );
+
+        // Live clock helper round-trips
+        let live = sign_jwt_hs256(secret, "alice", 60);
+        let live_claims = verify_jwt_hs256(secret, &live).unwrap();
+        assert_eq!(live_claims.sub, "alice");
+        assert_eq!(live_claims.exp, live_claims.iat + 60);
+    }
+
+    #[test]
+    fn jwt_accepts_extra_claims_and_rejects_bad_json() {
+        let secret = b"secret";
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let h = b64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let p = b64.encode(
+            br#"{"sub":"u1","iat":100,"exp":200,"roles":["admin"],"meta":{"ok":true,"n":-1.5,"x":null}}"#,
+        );
+        let input = format!("{h}.{p}");
+        let sig = b64.encode(hmac_sha256(secret, input.as_bytes()));
+        let token = format!("{input}.{sig}");
+        let claims = verify_jwt_hs256_at(secret, &token, 150).unwrap();
+        assert_eq!(claims.sub, "u1");
+
+        // Duplicate sub claim rejected
+        let dup_p = b64.encode(br#"{"sub":"u1","sub":"u2","iat":100,"exp":200}"#);
+        let dup_in = format!("{h}.{dup_p}");
+        let dup_sig = b64.encode(hmac_sha256(secret, dup_in.as_bytes()));
+        assert_eq!(
+            verify_jwt_hs256_at(secret, &format!("{dup_in}.{dup_sig}"), 150),
+            Err(JwtError::InvalidJson)
+        );
+    }
 
     #[test]
     fn verifies_apr1_sha1_sha256_and_digest_nonces() {

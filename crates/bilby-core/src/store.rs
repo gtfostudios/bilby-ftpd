@@ -164,6 +164,7 @@ mod tests {
             allowed_cidrs: vec![],
             denied_cidrs: vec![],
             virtual_folders: vec![],
+            acl_rules: vec![],
             quota: Default::default(),
         });
 

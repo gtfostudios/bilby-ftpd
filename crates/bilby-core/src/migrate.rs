@@ -579,6 +579,7 @@ fn migrate_sftpgo(config_text: &str, data_text: Option<&str>) -> Result<Migratio
                     allowed_cidrs,
                     denied_cidrs,
                     virtual_folders: vfs,
+                    acl_rules: vec![],
                     quota,
                 });
             }
@@ -697,6 +698,7 @@ fn migrate_proftpd(config_text: &str, data_text: Option<&str>) -> MigrationOutpu
                 allowed_cidrs: vec![],
                 denied_cidrs: vec![],
                 virtual_folders: vec![],
+                acl_rules: vec![],
                 quota: QuotaConfig::default(),
             });
         }
@@ -814,6 +816,7 @@ fn migrate_pureftpd(config_text: &str, data_text: Option<&str>) -> MigrationOutp
                 allowed_cidrs,
                 denied_cidrs,
                 virtual_folders: vec![],
+                acl_rules: vec![],
                 quota: QuotaConfig {
                     max_bytes,
                     max_files,
@@ -915,6 +918,7 @@ fn migrate_openssh(config_text: &str, data_text: Option<&str>) -> MigrationOutpu
                             allowed_cidrs: vec![],
                             denied_cidrs: vec![],
                             virtual_folders: vec![],
+                            acl_rules: vec![],
                             quota: QuotaConfig::default(),
                         });
                     }
@@ -1046,6 +1050,7 @@ fn migrate_unftp(config_text: &str, data_text: Option<&str>) -> Result<Migration
                     allowed_cidrs: vec![],
                     denied_cidrs: vec![],
                     virtual_folders: vec![],
+                    acl_rules: vec![],
                     quota: QuotaConfig::default(),
                 });
             }
@@ -1068,6 +1073,7 @@ fn migrate_unftp(config_text: &str, data_text: Option<&str>) -> Result<Migration
                         allowed_cidrs: vec![],
                         denied_cidrs: vec![],
                         virtual_folders: vec![],
+                        acl_rules: vec![],
                         quota: QuotaConfig::default(),
                     });
                 }
@@ -1194,6 +1200,7 @@ mod tests {
             allowed_cidrs: vec!["10.0.0.0/8".to_owned()],
             denied_cidrs: vec![],
             virtual_folders: vec![],
+            acl_rules: vec![],
             quota: QuotaConfig::default(),
         }];
         let existing = vec![UserConfig {
@@ -1206,6 +1213,7 @@ mod tests {
             allowed_cidrs: vec!["127.0.0.1/32".to_owned()],
             denied_cidrs: vec![],
             virtual_folders: vec![],
+            acl_rules: vec![],
             quota: QuotaConfig::default(),
         }];
         let count = merge_existing_users(&mut migrated, existing);

@@ -3,9 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use crate::acl::{CompiledAclRule, Permissions};
 
 /// Top-level daemon configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -183,6 +186,27 @@ fn default_read_only_tokens() -> Vec<String> {
     vec!["list".to_owned(), "download".to_owned()]
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AclRuleConfig {
+    pub pattern: String,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl AclRuleConfig {
+    /// Compile this TOML ACL rule into a linear-time `O(n)` matcher.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` (`InvalidInput`) if the glob pattern is invalid or exceeds limits.
+    pub fn compile(&self) -> io::Result<CompiledAclRule> {
+        let allow = Permissions::from_tokens(self.allow.iter().map(String::as_str));
+        let deny = Permissions::from_tokens(self.deny.iter().map(String::as_str));
+        CompiledAclRule::new(&self.pattern, allow, deny)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     pub username: String,
@@ -202,7 +226,19 @@ pub struct UserConfig {
     #[serde(default)]
     pub virtual_folders: Vec<VirtualFolderConfig>,
     #[serde(default)]
+    pub acl_rules: Vec<AclRuleConfig>,
+    #[serde(default)]
     pub quota: QuotaConfig,
+}
+
+impl UserConfig {
+    /// Compile all configured per-path ACL rules for this user.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` (`InvalidInput`) if any rule pattern fails compilation.
+    pub fn compile_acl_rules(&self) -> io::Result<Vec<CompiledAclRule>> {
+        self.acl_rules.iter().map(AclRuleConfig::compile).collect()
+    }
 }
 
 const fn default_true() -> bool {

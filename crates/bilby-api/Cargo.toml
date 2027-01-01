@@ -9,7 +9,7 @@ description = "Optional SFTPGo-compatible /api/v2 admin REST API and Prometheus 
 [dependencies]
 bilby-core = { workspace = true }
 bilby-defender = { workspace = true }
-bilby-sec = { workspace = true, features = ["ct", "hash", "token"] }
+bilby-sec = { workspace = true, features = ["auth", "ct", "hash", "token"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

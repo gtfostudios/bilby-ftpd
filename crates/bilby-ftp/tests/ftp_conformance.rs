@@ -2,15 +2,26 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bilby_core::config::{ServerConfig, UserConfig, VirtualFolderConfig};
+use bilby_core::config::{AclRuleConfig, QuotaConfig, ServerConfig, UserConfig, VirtualFolderConfig};
 use bilby_core::store::UserDirectory;
 use bilby_defender::{Defender, DefenderPolicy};
 use bilby_ftp::protocol::{parse_command_line, FtpCommand, ParseError, MAX_CONTROL_LINE_LEN};
+use bilby_ftp::server::{bind_passive_listener, load_tls_acceptor, BilbyFtpsServer};
 use bilby_ftp::session::{DataTransferOp, FtpControlSession, SessionAction};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::RootCertStore;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
 
 fn test_config(
     home: &std::path::Path,
@@ -33,6 +44,7 @@ fn test_config(
             physical_path: shared.to_path_buf(),
             permissions: vec!["list".to_owned(), "download".to_owned()],
         }],
+        acl_rules: vec![],
         quota: Default::default(),
     });
     Arc::new(cfg)
@@ -162,4 +174,457 @@ fn supports_hash_size_mdtm_mlst_and_blocks_ftp_bounce() {
         SessionAction::Reply(r) if r.code == 501
     ));
     assert!(def.is_banned(peer));
+}
+
+#[test]
+fn acl_rules_deny_wins_on_ftps_session() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("public.txt"), b"hello").unwrap();
+    fs::write(home.path().join("top.secret"), b"classified").unwrap();
+
+    let mut cfg = ServerConfig::default();
+    cfg.users.push(UserConfig {
+        username: "bob".to_owned(),
+        enabled: true,
+        home_dir: home.path().to_path_buf(),
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec![],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![AclRuleConfig {
+            pattern: "/*.secret".to_owned(),
+            allow: vec![],
+            deny: vec!["download".to_owned(), "delete".to_owned()],
+        }],
+        quota: QuotaConfig::default(),
+    });
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let def = Arc::new(Defender::new(DefenderPolicy::default()));
+    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut sess = FtpControlSession::new(cfg, users, def, peer, true);
+
+    let _ = sess.handle_command(FtpCommand::User("bob".to_owned()));
+    assert!(matches!(
+        sess.handle_command(FtpCommand::Pass("pass123".to_owned())),
+        SessionAction::Reply(r) if r.code == 230
+    ));
+    assert!(matches!(
+        sess.handle_command(parse_command_line("SIZE /public.txt").unwrap()),
+        SessionAction::Reply(r) if r.code == 213
+    ));
+    assert!(matches!(
+        sess.handle_command(parse_command_line("SIZE /top.secret").unwrap()),
+        SessionAction::Reply(r) if r.code == 550
+    ));
+    assert!(matches!(
+        sess.handle_command(parse_command_line("DELE /top.secret").unwrap()),
+        SessionAction::Reply(r) if r.code == 550
+    ));
+}
+
+#[tokio::test]
+async fn passive_port_range_binds_within_range_and_fails_when_exhausted() {
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    // (0, 0) explicitly requests an ephemeral OS port.
+    let (_ephem, ephem_port) = bind_passive_listener(ip, (0, 0)).unwrap();
+    assert!(ephem_port > 0);
+
+    // Inverted range must fail cleanly.
+    let err = bind_passive_listener(ip, (50_010, 50_005)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Reserve a tiny contiguous range using a probe listener first.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let _l1 = bind_passive_listener(ip, (base, base)).unwrap();
+    assert_eq!(_l1.1, base);
+    let exhausted = bind_passive_listener(ip, (base, base)).unwrap_err();
+    assert_eq!(exhausted.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+fn generate_ephemeral_tls_pair(
+    dir: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let ca_key_path = dir.join("ca_key.pem");
+    let ca_path = dir.join("ca.pem");
+    let csr_path = dir.join("leaf.csr");
+    let ext_path = dir.join("leaf.ext");
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+
+    let ca_status = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=bilby-ftp-test-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout",
+        ])
+        .arg(&ca_key_path)
+        .arg("-out")
+        .arg(&ca_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("openssl required for FTPS TLS resumption test");
+    assert!(ca_status.success(), "openssl CA generation failed");
+
+    let csr_status = Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-keyout",
+        ])
+        .arg(&key_path)
+        .arg("-out")
+        .arg(&csr_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("openssl CSR generation failed");
+    assert!(csr_status.success(), "openssl CSR generation failed");
+
+    fs::write(
+        &ext_path,
+        "basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=IP:127.0.0.1\n",
+    )
+    .unwrap();
+
+    let sign_status = Command::new("openssl")
+        .args(["x509", "-req", "-in"])
+        .arg(&csr_path)
+        .arg("-CA")
+        .arg(&ca_path)
+        .arg("-CAkey")
+        .arg(&ca_key_path)
+        .args(["-CAcreateserial", "-days", "1", "-extfile"])
+        .arg(&ext_path)
+        .arg("-out")
+        .arg(&cert_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("openssl leaf signing failed");
+    assert!(sign_status.success(), "openssl leaf signing failed");
+
+    (ca_path, cert_path, key_path)
+}
+
+fn build_client_connector(cert_path: &Path) -> TlsConnector {
+    let cert_file = File::open(cert_path).unwrap();
+    let mut reader = BufReader::new(cert_file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots.add(cert).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(cfg))
+}
+
+async fn read_ftp_reply<S: AsyncBufReadExt + Unpin>(reader: &mut S) -> (u16, String) {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.unwrap();
+    assert!(n > 0, "unexpected EOF on FTP control channel");
+    let code: u16 = line[..3].parse().unwrap();
+    if line.as_bytes().get(3) == Some(&b'-') {
+        let end_prefix = format!("{code} ");
+        loop {
+            let mut next = String::new();
+            let m = reader.read_line(&mut next).await.unwrap();
+            assert!(m > 0, "unexpected EOF inside multiline reply");
+            if next.starts_with(&end_prefix) {
+                return (code, next.trim_end().to_owned());
+            }
+        }
+    }
+    (code, line.trim_end().to_owned())
+}
+
+async fn send_ftp_cmd<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    reader: &mut AsyncBufReader<S>,
+    cmd: &str,
+) {
+    let inner = reader.get_mut();
+    inner.write_all(cmd.as_bytes()).await.unwrap();
+    inner.write_all(b"\r\n").await.unwrap();
+    inner.flush().await.unwrap();
+}
+
+fn parse_epsv_port(reply_line: &str) -> u16 {
+    let start = reply_line.find("(|||").unwrap() + 4;
+    let end = reply_line[start..].find("|)").unwrap() + start;
+    reply_line[start..end].parse().unwrap()
+}
+
+#[tokio::test]
+async fn ftps_enforces_tls_session_resumption_and_tracks_active_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let (ca_path, cert_path, key_path) = generate_ephemeral_tls_pair(dir.path());
+    let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+
+    let mut cfg = ServerConfig::default();
+    cfg.ftps.require_tls_session_resumption = true;
+    cfg.ftps.passive_port_range = (0, 0);
+    cfg.users.push(UserConfig {
+        username: "alice".to_owned(),
+        enabled: true,
+        home_dir: home.clone(),
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec![],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![],
+        quota: QuotaConfig::default(),
+    });
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let defender = Arc::new(Defender::new(DefenderPolicy::default()));
+    let active = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = BilbyFtpsServer::new(cfg, users, defender, Some(acceptor), false)
+        .with_active_connections(Arc::clone(&active));
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(listener).await;
+    });
+
+    // Shared connector caches the TLS session ticket from the control channel.
+    let resumed_connector = build_client_connector(&ca_path);
+    // Fresh connector has NO cached ticket -> server must reject its data channel with 425.
+    let unresumed_connector = build_client_connector(&ca_path);
+    let server_name = ServerName::from(addr.ip()).to_owned();
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut plain = AsyncBufReader::new(tcp);
+    assert_eq!(read_ftp_reply(&mut plain).await.0, 220);
+    assert_eq!(active.load(Ordering::Relaxed), 1);
+
+    send_ftp_cmd(&mut plain, "AUTH TLS").await;
+    assert_eq!(read_ftp_reply(&mut plain).await.0, 234);
+    let tls_ctrl = resumed_connector
+        .connect(server_name.clone(), plain.into_inner())
+        .await
+        .unwrap();
+    let mut ctrl = AsyncBufReader::new(tls_ctrl);
+
+    send_ftp_cmd(&mut ctrl, "USER alice").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 331);
+    send_ftp_cmd(&mut ctrl, "PASS pass123").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 230);
+    send_ftp_cmd(&mut ctrl, "PBSZ 0").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 200);
+    send_ftp_cmd(&mut ctrl, "PROT P").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 200);
+
+    // 1. Resumed data channel MUST succeed with 226.
+    send_ftp_cmd(&mut ctrl, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(code, 229);
+    let data_port = parse_epsv_port(&line);
+    send_ftp_cmd(&mut ctrl, "STOR ok.txt").await;
+    let data_tcp = TcpStream::connect(SocketAddr::new(addr.ip(), data_port))
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 150);
+    let mut data_tls = resumed_connector
+        .connect(server_name.clone(), data_tcp)
+        .await
+        .unwrap();
+    data_tls.write_all(b"resumed-payload").await.unwrap();
+    data_tls.shutdown().await.unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 226);
+    assert_eq!(fs::read(home.join("ok.txt")).unwrap(), b"resumed-payload");
+
+    // 2. Unresumed data channel MUST be rejected with 425.
+    send_ftp_cmd(&mut ctrl, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(code, 229);
+    let data_port2 = parse_epsv_port(&line);
+    send_ftp_cmd(&mut ctrl, "STOR blocked.txt").await;
+    let data_tcp2 = TcpStream::connect(SocketAddr::new(addr.ip(), data_port2))
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 150);
+    let mut data_tls2 = unresumed_connector
+        .connect(server_name, data_tcp2)
+        .await
+        .unwrap();
+    let _ = data_tls2.write_all(b"should-reject").await;
+    let (reject_code, reject_msg) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(reject_code, 425, "expected 425 rejection, got {reject_code}: {reject_msg}");
+    assert!(!home.join("blocked.txt").exists());
+
+    send_ftp_cmd(&mut ctrl, "QUIT").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 221);
+    drop(ctrl);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(active.load(Ordering::Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn ftps_implicit_tls_sends_greeting_and_resumes_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("greet.txt"), b"implicit-ok").unwrap();
+    let (ca_path, cert_path, key_path) = generate_ephemeral_tls_pair(dir.path());
+    let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+
+    let mut cfg = ServerConfig::default();
+    cfg.ftps.require_tls_session_resumption = true;
+    cfg.ftps.passive_port_range = (0, 0);
+    cfg.users.push(UserConfig {
+        username: "alice".to_owned(),
+        enabled: true,
+        home_dir: home,
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec![],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![],
+        quota: QuotaConfig::default(),
+    });
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let defender = Arc::new(Defender::new(DefenderPolicy::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = BilbyFtpsServer::new(cfg, users, defender, Some(acceptor), true);
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(listener).await;
+    });
+
+    let connector = build_client_connector(&ca_path);
+    let server_name = ServerName::from(addr.ip()).to_owned();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls_ctrl = connector.connect(server_name.clone(), tcp).await.unwrap();
+    let mut ctrl = AsyncBufReader::new(tls_ctrl);
+
+    // Implicit TLS must send 220 immediately after handshake.
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 220);
+    send_ftp_cmd(&mut ctrl, "USER alice").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 331);
+    send_ftp_cmd(&mut ctrl, "PASS pass123").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 230);
+    send_ftp_cmd(&mut ctrl, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(code, 229);
+    let data_port = parse_epsv_port(&line);
+    send_ftp_cmd(&mut ctrl, "RETR greet.txt").await;
+    let data_tcp = TcpStream::connect(SocketAddr::new(addr.ip(), data_port))
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 150);
+    let mut data_tls = connector.connect(server_name, data_tcp).await.unwrap();
+    let mut got = Vec::new();
+    data_tls.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"implicit-ok");
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 226);
+    task.abort();
+}
+
+#[tokio::test]
+async fn ftps_bandwidth_limiter_throttles_upload() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = ServerConfig::default();
+    cfg.ftps.allow_plaintext_ftp = true;
+    cfg.ftps.passive_port_range = (0, 0);
+    cfg.users.push(UserConfig {
+        username: "slow".to_owned(),
+        enabled: true,
+        home_dir: home.path().to_path_buf(),
+        password_hash: Some(format!("sha256${}", bilby_sec::hash::sha256_hex(b"pass123"))),
+        public_keys: vec![],
+        permissions: vec!["*".to_owned()],
+        allowed_cidrs: vec![],
+        denied_cidrs: vec![],
+        virtual_folders: vec![],
+        acl_rules: vec![],
+        quota: QuotaConfig {
+            upload_bandwidth_kbps: 128, // 128 KiB/s with 128 KiB burst
+            ..QuotaConfig::default()
+        },
+    });
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let defender = Arc::new(Defender::new(DefenderPolicy::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = BilbyFtpsServer::new(cfg, users, defender, None, false);
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(listener).await;
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut ctrl = AsyncBufReader::new(tcp);
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 220);
+    send_ftp_cmd(&mut ctrl, "USER slow").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 331);
+    send_ftp_cmd(&mut ctrl, "PASS pass123").await;
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 230);
+    send_ftp_cmd(&mut ctrl, "EPSV").await;
+    let (code, line) = read_ftp_reply(&mut ctrl).await;
+    assert_eq!(code, 229);
+    let data_port = parse_epsv_port(&line);
+
+    let payload = vec![b'x'; 256 * 1024]; // 2x burst size => ~1s throttle delay
+    let started = Instant::now();
+    send_ftp_cmd(&mut ctrl, "STOR throttled.bin").await;
+    let mut data_tcp = TcpStream::connect(SocketAddr::new(addr.ip(), data_port))
+        .await
+        .unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 150);
+    data_tcp.write_all(&payload).await.unwrap();
+    data_tcp.shutdown().await.unwrap();
+    assert_eq!(read_ftp_reply(&mut ctrl).await.0, 226);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(750),
+        "expected bandwidth throttling delay >= 750ms, got {elapsed:?}"
+    );
+    assert_eq!(fs::metadata(home.path().join("throttled.bin")).unwrap().len(), 256 * 1024);
+    task.abort();
 }

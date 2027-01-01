@@ -266,6 +266,7 @@ version = "0.1.0"
 dependencies = [
  "bilby-core",
  "bilby-defender",
+ "bilby-net",
  "bilby-vfs",
  "rand",
  "russh",

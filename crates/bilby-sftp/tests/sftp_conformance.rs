@@ -324,3 +324,70 @@ fn adversarial_handle_exhaustion_quota_and_readonly_mount() {
         }
     ));
 }
+
+#[test]
+fn toml_acl_rules_enforce_deny_wins_in_sftp() {
+    let home = tempfile::tempdir().unwrap();
+    let secret_dir = home.path().join("private");
+    fs::create_dir_all(&secret_dir).unwrap();
+    fs::write(home.path().join("public.txt"), b"ok").unwrap();
+    fs::write(secret_dir.join("keys.pem"), b"top-secret").unwrap();
+
+    let cfg = bilby_core::config::ServerConfig::from_toml_str(&format!(
+        r#"
+[[users]]
+username = "alice"
+home_dir = "{}"
+permissions = ["*"]
+
+[[users.acl_rules]]
+pattern = "/private/*"
+allow = ["list"]
+deny = ["download", "delete"]
+"#,
+        home.path().display()
+    ))
+    .expect("parse TOML with acl_rules");
+
+    let user = &cfg.users[0];
+    let acl_rules = user.compile_acl_rules().expect("compile acl_rules");
+    let base_perms = Permissions::from_tokens(user.permissions.iter().map(String::as_str));
+    let quota = QuotaTracker::new(user.quota.clone(), 0, 0);
+    let vfs = VirtualFs::new(&user.home_dir, base_perms, vec![], acl_rules, quota).unwrap();
+    let mut sess = SftpSession::new(vfs);
+
+    // Public file remains readable.
+    let ok_open = sess.handle_request(SftpRequest::Open {
+        id: 1,
+        filename: "/public.txt".to_owned(),
+        pflags: SSH_FXF_READ,
+        attrs: FileAttrs::default(),
+    });
+    assert!(matches!(ok_open, SftpResponse::Handle { .. }));
+
+    // /private/keys.pem download and delete are denied despite base permissions = ["*"].
+    let denied_open = sess.handle_request(SftpRequest::Open {
+        id: 2,
+        filename: "/private/keys.pem".to_owned(),
+        pflags: SSH_FXF_READ,
+        attrs: FileAttrs::default(),
+    });
+    assert!(matches!(
+        denied_open,
+        SftpResponse::Status {
+            code: StatusCode::PermissionDenied,
+            ..
+        }
+    ));
+    let denied_rm = sess.handle_request(SftpRequest::Remove {
+        id: 3,
+        filename: "/private/keys.pem".to_owned(),
+    });
+    assert!(matches!(
+        denied_rm,
+        SftpResponse::Status {
+            code: StatusCode::PermissionDenied,
+            ..
+        }
+    ));
+}
