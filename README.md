@@ -4,7 +4,7 @@ A clean-room, memory-safe, security-first SFTP and FTPS server written in Rust (
 
 Named after the Australian dinkyftpd, a desert marsupial with a backward-facing pouch built to carry cargo safely while keeping dirt and intruders out.
 
-[Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [Security](SECURITY.md) | [Testing](TESTING.md) | [Changelog](CHANGELOG.md) | [Wiki](https://github.com/gtfostudios/bilby-ftpd/wiki)
+[Benchmarks](BENCHMARKS.md) | [Compatibility](COMPATIBILITY.md) | [Security](SECURITY.md) | [Testing](TESTING.md) | [Changelog](CHANGELOG.md) | [Wiki](https://github.com/gtfostudios/dinkyftpd/wiki)
 
 ## What It Ships
 
@@ -31,7 +31,7 @@ Honest trade-off: Pure-FTPd wins 1 GiB upload because it skips per-file `fsync`,
 
 ## Installation
 
-Prebuilt binaries and packages are published on [GitHub Releases](https://github.com/gtfostudios/bilby-ftpd/releases) with `SHA256SUMS`:
+Prebuilt binaries and packages are published on [GitHub Releases](https://github.com/gtfostudios/dinkyftpd/releases) with `SHA256SUMS`:
 
 - Linux (`amd64` / `arm64`): `.deb` (`sudo apt install ./dinkyftpd_*.deb` or `dpkg -i`), `.rpm` (`sudo dnf install ./dinkyftpd-*.rpm`), or `.tar.gz` tarball. The `.deb` and `.rpm` packages install `/usr/bin/dinkyftpd`, `/lib/systemd/system/dinkyftpd.service`, and `/etc/dinkyftpd/dinkyftpd.toml`.
 - macOS (`aarch64`): `.tar.gz` tarball.

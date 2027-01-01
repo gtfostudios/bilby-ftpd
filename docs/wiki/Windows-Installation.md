@@ -4,7 +4,7 @@ Use this guide to install `dinkyftpd` on 64-bit Windows (`windows-x86_64`) via t
 
 ## Minimal Working Setup
 
-Download `dinkyftpd-0.1.0-windows-x86_64.msi` and `SHA256SUMS` from the [GitHub Releases](https://github.com/gtfostudios/bilby-ftpd/releases) page, verify the hash, install silently, and initialize the service from an elevated PowerShell session:
+Download `dinkyftpd-0.1.0-windows-x86_64.msi` and `SHA256SUMS` from the [GitHub Releases](https://github.com/gtfostudios/dinkyftpd/releases) page, verify the hash, install silently, and initialize the service from an elevated PowerShell session:
 
 ```powershell
 # 1. Verify the SHA-256 checksum against SHA256SUMS

@@ -4,7 +4,7 @@ This guide walks through building `dinkyftpd` from source, generating a minimal 
 
 ## Linux Packages (`.deb` and `.rpm`)
 
-Download the matching `amd64` or `arm64` package from [GitHub Releases](https://github.com/gtfostudios/bilby-ftpd/releases), verify `SHA256SUMS`, and install with your package manager:
+Download the matching `amd64` or `arm64` package from [GitHub Releases](https://github.com/gtfostudios/dinkyftpd/releases), verify `SHA256SUMS`, and install with your package manager:
 
 ```sh
 # Debian / Ubuntu

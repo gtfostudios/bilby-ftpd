@@ -1,6 +1,6 @@
 # Benchmarks and Performance
 
-This page summarizes measured memory footprint, throughput, concurrency scaling, and flood resistance for `dinkyftpd` v0.1.0, plus instructions for running `dinkyftp-bench` on your own hardware. Raw tables and earlier phase logs live in [BENCHMARKS.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/BENCHMARKS.md).
+This page summarizes measured memory footprint, throughput, concurrency scaling, and flood resistance for `dinkyftpd` v0.1.0, plus instructions for running `dinkyftp-bench` on your own hardware. Raw tables and earlier phase logs live in [BENCHMARKS.md](https://github.com/gtfostudios/dinkyftpd/blob/main/BENCHMARKS.md).
 
 ## Running `dinkyftp-bench` on Your Server
 
@@ -137,7 +137,7 @@ Three details matter when reading those numbers:
 
 - `dinkyftpd` runs Argon2id (`m=19456, t=2, p=1`), which warms glibc malloc arenas during the 100-login burst (`6.08 MiB` to `46.47 MiB` `Pss`, `413.6 KiB/conn`). After the 100-session tier closes and arenas are warm, opening 500 sessions moves `Pss` from the warm 0-session baseline of `46.48 MiB` to `57.12 MiB` (`21.8 KiB/conn` incremental, or `104.53 KiB/conn` averaged from cold idle). Its uploads stage atomically with `fsync`.
 - ProFTPD marks itself non-dumpable, so unprivileged `smaps_rollup` reads fail (`Pss` shown as `n/a`); summed `VmRSS` counts shared pages across `501` processes. Pure-FTPd wins upload at `2,324.6 MiB/s` without per-file `fsync`, but its 2-process privsep spawns `1,001` processes at 500 sessions.
-- unFTP ships GCS, OpenDAL, LDAP, REST, and PAM backends and uses plaintext JSON auth here, but rejects TLS 1.3-only clients (negotiating `TLSv1_2`), runs `34` idle threads, and spends `4,680` to `4,870 ms` of CPU per 1 GiB transfer. Full 100c/500c tables and trade-offs live in [BENCHMARKS.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/BENCHMARKS.md).
+- unFTP ships GCS, OpenDAL, LDAP, REST, and PAM backends and uses plaintext JSON auth here, but rejects TLS 1.3-only clients (negotiating `TLSv1_2`), runs `34` idle threads, and spends `4,680` to `4,870 ms` of CPU per 1 GiB transfer. Full 100c/500c tables and trade-offs live in [BENCHMARKS.md](https://github.com/gtfostudios/dinkyftpd/blob/main/BENCHMARKS.md).
 
 ## Practical Tuning Notes (v0.1.0)
 
@@ -154,4 +154,4 @@ Three details matter when reading those numbers:
 - [[dinkyftpd|dinkyftpd]]
 - [[Security, Defender, and Systemd|Security-Defender-and-Systemd]]
 - [[Troubleshooting and FAQ|Troubleshooting-and-FAQ]]
-- [BENCHMARKS.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/BENCHMARKS.md)
+- [BENCHMARKS.md](https://github.com/gtfostudios/dinkyftpd/blob/main/BENCHMARKS.md)

@@ -14,8 +14,8 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/gtfostudios/bilby-ftpd" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/gtfostudios/bilby-ftpd/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/gtfostudios/dinkyftpd" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/gtfostudios/dinkyftpd/issues" />
     <Property Id="ARPCOMMENTS" Value="Memory-safe Rust SFTP and FTPS server with native Windows service support" />
 
     <Feature Id="MainFeature"

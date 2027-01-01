@@ -22,12 +22,12 @@ Operator guides, command reference, and configuration notes for `dinkyftpd` v0.1
 
 These wiki pages focus on day-to-day setup and operations. Design specs, test plans, and milestone history live in the main repository:
 
-- [README.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/README.md)
-- [BENCHMARKS.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/BENCHMARKS.md)
-- [COMPATIBILITY.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/COMPATIBILITY.md)
-- [SECURITY.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/SECURITY.md)
-- [TESTING.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/TESTING.md)
-- [CHANGELOG.md](https://github.com/gtfostudios/bilby-ftpd/blob/main/CHANGELOG.md)
+- [README.md](https://github.com/gtfostudios/dinkyftpd/blob/main/README.md)
+- [BENCHMARKS.md](https://github.com/gtfostudios/dinkyftpd/blob/main/BENCHMARKS.md)
+- [COMPATIBILITY.md](https://github.com/gtfostudios/dinkyftpd/blob/main/COMPATIBILITY.md)
+- [SECURITY.md](https://github.com/gtfostudios/dinkyftpd/blob/main/SECURITY.md)
+- [TESTING.md](https://github.com/gtfostudios/dinkyftpd/blob/main/TESTING.md)
+- [CHANGELOG.md](https://github.com/gtfostudios/dinkyftpd/blob/main/CHANGELOG.md)
 
 ## Quick Mental Model
 

@@ -17,9 +17,9 @@
 - [[Troubleshooting and FAQ|Troubleshooting-and-FAQ]]
 
 ### Repository Docs
-- [README](https://github.com/gtfostudios/bilby-ftpd/blob/main/README.md)
-- [BENCHMARKS](https://github.com/gtfostudios/bilby-ftpd/blob/main/BENCHMARKS.md)
-- [COMPATIBILITY](https://github.com/gtfostudios/bilby-ftpd/blob/main/COMPATIBILITY.md)
-- [SECURITY](https://github.com/gtfostudios/bilby-ftpd/blob/main/SECURITY.md)
-- [TESTING](https://github.com/gtfostudios/bilby-ftpd/blob/main/TESTING.md)
-- [CHANGELOG](https://github.com/gtfostudios/bilby-ftpd/blob/main/CHANGELOG.md)
+- [README](https://github.com/gtfostudios/dinkyftpd/blob/main/README.md)
+- [BENCHMARKS](https://github.com/gtfostudios/dinkyftpd/blob/main/BENCHMARKS.md)
+- [COMPATIBILITY](https://github.com/gtfostudios/dinkyftpd/blob/main/COMPATIBILITY.md)
+- [SECURITY](https://github.com/gtfostudios/dinkyftpd/blob/main/SECURITY.md)
+- [TESTING](https://github.com/gtfostudios/dinkyftpd/blob/main/TESTING.md)
+- [CHANGELOG](https://github.com/gtfostudios/dinkyftpd/blob/main/CHANGELOG.md)

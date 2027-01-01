@@ -9,7 +9,7 @@ section: "net"
 priority: "optional"
 maintainer: "GTFO Studios <packages@gtfostudios.com>"
 description: "Clean-room, memory-safe Rust SFTP and FTPS server"
-homepage: "https://github.com/gtfostudios/bilby-ftpd"
+homepage: "https://github.com/gtfostudios/dinkyftpd"
 license: "MIT OR Apache-2.0"
 
 contents:
