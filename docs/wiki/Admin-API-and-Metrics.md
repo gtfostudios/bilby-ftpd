@@ -19,7 +19,7 @@ Export admin credentials (or pass them through systemd `LoadCredentialEncrypted`
 
 ```sh
 curl -s http://127.0.0.1:8090/api/v1/token --user "$BILBY_ADMIN_USER:$BILBY_ADMIN_PASS"
-# {"access_token":"<hex>","token_type":"Bearer"}
+# {"access_token":"<header>.<payload>.<signature>","token_type":"Bearer","expires_at":1767229200}
 
 TOKEN=$(curl -sf http://127.0.0.1:8090/api/v1/token --user "$BILBY_ADMIN_USER:$BILBY_ADMIN_PASS" | jq -r .access_token)
 curl -sf http://127.0.0.1:8090/api/v1/status -H "Authorization: Bearer $TOKEN"
@@ -32,7 +32,7 @@ The default loopback listener is `127.0.0.1:8090` (`DEFAULT_ADMIN_BIND`). The HT
 
 `GET /api/v1/token` (and `GET /api/v2/token` when enabled) requires HTTP Basic auth (`Authorization: Basic <base64(user:pass)>`). All other `/api/v1/*` and `/api/v2/*` routes require `Authorization: Bearer <access_token>`. Both checks use constant-time string comparison (`bilby_sec::ct::ct_eq_str`). `GET /metrics` requires no authentication.
 
-Tokens are deterministic HMAC-SHA256 digests (`hmac_sha256_hex(token_secret, admin_user)`). Keep `BILBY_TOKEN_SECRET` fixed across restarts if automation caches tokens. If `BILBY_TOKEN_SECRET` is unset, `bilby-ftpd` generates 32 random bytes at startup (64 hex characters), so previously issued tokens become invalid after a restart.
+Tokens are RFC 7519 HS256 JWTs signed with `BILBY_TOKEN_SECRET` (`bilby_sec::auth::sign_jwt_hs256_at`) and verified with `verify_jwt_hs256`. Each token carries an expiry timestamp (`expires_at`, default 3600 seconds) and requires `Authorization: Bearer <jwt>`. Keep `BILBY_TOKEN_SECRET` fixed across restarts if automation caches tokens. If `BILBY_TOKEN_SECRET` is unset, `bilby-ftpd` generates 32 random bytes at startup (64 hex characters), so previously issued tokens become invalid after a restart.
 
 At startup, `load_api_credentials()` reads process environment variables first, then lets `$CREDENTIALS_DIRECTORY/admin.env` override any non-empty key:
 
@@ -49,9 +49,9 @@ Blank lines and `#` comments in `admin.env` are ignored, and surrounding single 
 | Method | Path | Auth | Behavior |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/metrics` | None | Returns Prometheus `text/plain; version=0.0.4` exposition. |
-| `GET` | `/api/v1/token` | Basic | Returns `{"access_token":"...","token_type":"Bearer"}`. |
-| `GET` | `/api/v1/status` | Bearer | Returns daemon version, SFTP/FTPS bind info, Defender status, and active connection count. |
-| `GET` | `/api/v1/connections` | Bearer | Returns `[]` (live session listing is not yet wired to the HTTP API). |
+| `GET` | `/api/v1/token` | Basic | Returns `{"access_token":"<jwt>","token_type":"Bearer","expires_at":<unix_secs>}`. |
+| `GET` | `/api/v1/status` | Bearer | Returns daemon version, SFTP/FTPS bind info, Defender status, and live `active_connections` count. |
+| `GET` | `/api/v1/connections` | Bearer | Returns `[]` (per-session snapshot listing is not yet wired to the HTTP API; use `/api/v1/status` or `/metrics` for live active counts). |
 | `DELETE` | `/api/v1/connections/{id}` | Bearer | Returns `{"message":"connection closed"}` (placeholder response). |
 | `GET` | `/api/v1/defender/hosts` | Bearer | Returns JSON array of currently banned hosts (`ip`, `score`, `ban_remaining_secs`, `offenses`). |
 | `DELETE` | `/api/v1/defender/hosts/{ip}` | Bearer | Unbans an IPv4, IPv6, or IPv4-mapped IPv6 address. Returns `400` on invalid IP syntax. |
@@ -118,22 +118,23 @@ curl -sf -X POST http://127.0.0.1:8090/api/v1/users \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "username": "deploy",
+    "username": "alice",
     "status": 1,
-    "home_dir": "/var/lib/bilby-ftpd/deploy",
+    "home_dir": "/var/lib/bilby-ftpd/alice",
     "password": "replace-with-strong-password",
-    "public_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey deploy@workstation"],
+    "public_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey alice@workstation"],
     "permissions": {"/": ["list"], "/site_a": ["*"]},
     "virtual_folders": [{"name": "site_a", "virtual_path": "/site_a"}],
     "filters": {"allowed_ip": ["198.51.100.0/24"]}
   }'
 
-curl -sf -X PUT http://127.0.0.1:8090/api/v1/users/deploy \
+API_USER=alice
+curl -sf -X PUT "http://127.0.0.1:8090/api/v1/users/$API_USER" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"username":"deploy","status":1,"home_dir":"/var/lib/bilby-ftpd/deploy","permissions":{"/":["list","download"]}}'
+  -d '{"username":"alice","status":1,"home_dir":"/var/lib/bilby-ftpd/alice","permissions":{"/":["list","download"]}}'
 
-curl -sf -X DELETE http://127.0.0.1:8090/api/v1/users/deploy \
+curl -sf -X DELETE "http://127.0.0.1:8090/api/v1/users/$API_USER" \
   -H "Authorization: Bearer $TOKEN"
 ```
 

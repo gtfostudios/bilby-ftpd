@@ -23,9 +23,11 @@ jobs:
           - target_label: linux-x86_64
             os: ubuntu-24.04
             archive: tar.gz
+            pkg_arch: amd64
           - target_label: linux-aarch64
             os: ubuntu-24.04-arm
             archive: tar.gz
+            pkg_arch: arm64
           - target_label: macos-aarch64
             os: macos-15
             archive: tar.gz
@@ -90,6 +92,34 @@ jobs:
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           echo "ARTIFACT=${STAGE}.tar.gz" >> "$GITHUB_ENV"
 
+      - name: Package .deb and .rpm (Linux)
+        if: matrix.pkg_arch != ''
+        shell: bash
+        env:
+          PKG_ARCH: ${{ matrix.pkg_arch }}
+          REF_NAME: ${{ github.ref_name }}
+          NFPM_VERSION: "2.49.2"
+        run: |
+          if [[ "$REF_NAME" == v* ]]; then
+            PKG_VERSION="${REF_NAME#v}"
+          else
+            PKG_VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)"
+          fi
+          export PKG_VERSION PKG_ARCH PKG_BIN_PATH="./target/release/bilby-ftpd"
+
+          NFPM_DEB="nfpm_${NFPM_VERSION}_${PKG_ARCH}.deb"
+          curl -fsSL -o "/tmp/${NFPM_DEB}" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${NFPM_DEB}"
+          sudo dpkg -i "/tmp/${NFPM_DEB}"
+          rm -f "/tmp/${NFPM_DEB}"
+
+          mkdir -p release-out
+          mv "$ARTIFACT" release-out/
+          envsubst < packaging/nfpm.yaml > /tmp/nfpm.rendered.yaml
+          nfpm package -f /tmp/nfpm.rendered.yaml -p deb -t release-out/
+          nfpm package -f /tmp/nfpm.rendered.yaml -p rpm -t release-out/
+          rm -f /tmp/nfpm.rendered.yaml
+          ls -la release-out/
+
       - name: Package zip and MSI installer (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -120,12 +150,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
           Move-Item "$STAGE.zip", $MSI -Destination release-out\
 
-      - name: Upload release artifact (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Upload release artifact (macOS)
+        if: matrix.archive == 'tar.gz' && matrix.pkg_arch == ''
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_label }}
           path: ${{ env.ARTIFACT }}
+          if-no-files-found: error
+
+      - name: Upload release artifacts (Linux)
+        if: matrix.pkg_arch != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_label }}
+          path: release-out/*
           if-no-files-found: error
 
       - name: Upload release artifacts (Windows)
@@ -151,7 +189,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum bilby-ftpd-*.tar.gz bilby-ftpd-*.zip bilby-ftpd-*.msi > SHA256SUMS
+          sha256sum bilby-ftpd-*.tar.gz bilby-ftpd-*.deb bilby-ftpd-*.rpm bilby-ftpd-*.zip bilby-ftpd-*.msi > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -159,13 +197,15 @@ jobs:
         with:
           files: |
             dist/bilby-ftpd-*.tar.gz
+            dist/bilby-ftpd-*.deb
+            dist/bilby-ftpd-*.rpm
             dist/bilby-ftpd-*.zip
             dist/bilby-ftpd-*.msi
             dist/SHA256SUMS
           generate_release_notes: true
           prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
           body: |
-            Clean-room, memory-safe Rust SFTP and FTPS server release binaries and native Windows `.msi` installer.
+            Clean-room, memory-safe Rust SFTP and FTPS server release tarballs, Linux `.deb`/`.rpm` packages, and native Windows `.msi` installer.
 
             Verify checksums before extracting or installing:
             ```sh

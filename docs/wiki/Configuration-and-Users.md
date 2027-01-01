@@ -47,6 +47,7 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | Key | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
 | `users_file` | Path string | unset | Optional external TOML file containing `[[users]]`. Merged at load time and updated atomically (`0600`) on API user mutations. |
+| `trusted_proxy_cidrs` | Array of strings | `[]` | CIDRs of trusted reverse proxies allowed to send HAProxy PROXY Protocol v1/v2 headers. Empty by default so untrusted peers cannot spoof client IPs. |
 | `users` | Array of tables | `[]` | Inline `[[users]]` entries. When a username appears in both `users` and `users_file`, the inline entry wins. |
 
 ## `[sftp]`
@@ -56,7 +57,7 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | `enabled` | bool | `true` | Enables the SFTP v3 listener. |
 | `bind_addr` | string | `"0.0.0.0:2222"` | TCP socket address to bind. |
 | `host_key_path` | path | `"/etc/bilby-ftpd/ssh_host_ed25519_key"` | Ed25519 SSH host key path. |
-| `max_auth_tries` | integer | `3` | Maximum authentication attempts per connection (parsed and migrated in `SftpConfig`, not yet enforced by `bilby-sftp`'s `russh` handler). |
+| `max_auth_tries` | integer | `3` | Maximum authentication attempts per SSH connection enforced by `bilby-sftp`. |
 | `idle_timeout_secs` | integer | `300` | Idle session timeout in seconds. |
 
 ## `[ftps]`
@@ -65,11 +66,11 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | :--- | :--- | :--- | :--- |
 | `enabled` | bool | `true` | Enables the FTPS listener. |
 | `bind_addr` | string | `"0.0.0.0:2121"` | Control channel bind address. |
-| `implicit_tls_port` | integer | unset | Optional implicit FTPS port field in config schema; `bilby-ftpd` `main.rs` does not yet spawn an implicit TLS listener (`implicit_tls: false`). |
+| `implicit_tls_port` | integer | unset | Optional implicit FTPS listener port (for example `990`). |
 | `allow_plaintext_ftp` | bool | `false` | Keeps unencrypted FTP disabled unless explicitly enabled. |
-| `require_tls_session_resumption` | bool | `true` | Policy flag parsed and stored as default; `bilby-ftp` currently uses `rustls` defaults and does not yet separately reject non-resumed data-channel handshakes. |
+| `require_tls_session_resumption` | bool | `true` | Requires data-channel TLS handshakes to resume the control-channel session (backed by `ServerSessionMemoryCache` and `Ticketer`). |
 | `allow_active_mode` | bool | `false` | Disables `PORT`/`EPRT` active mode by default. |
-| `passive_port_range` | `[u16, u16]` | `[50000, 50100]` | Inclusive port range for passive data listeners (`bind_passive_listener` in `bilby-ftp` currently binds ephemeral port `0` rather than selecting from this range). |
+| `passive_port_range` | `[u16, u16]` | `[50000, 50100]` | Inclusive TCP port range for passive data listeners. |
 | `tls_cert_path` | path | `"/etc/bilby-ftpd/tls_cert.pem"` | PEM certificate chain path. |
 | `tls_key_path` | path | `"/etc/bilby-ftpd/tls_key.pem"` | PEM private key path. |
 
@@ -82,7 +83,7 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | `observation_window_secs` | integer | `900` | Rolling window length in seconds. |
 | `ban_duration_secs` | integer | `1800` | Base ban duration in seconds. |
 | `max_tracked_ips` | integer | `16384` | Upper bound on tracked IP entries in memory. |
-| `exempt_cidrs` | array of strings | `["127.0.0.1/8", "::1/128"]` | CIDRs exempt from banning (`main.rs` currently constructs `DefenderPolicy` with `..Default::default()`, so only loopback exemptions apply today). |
+| `exempt_cidrs` | array of strings | `["127.0.0.1/8", "::1/128"]` | CIDRs exempt from banning, wired directly into `DefenderPolicy` at startup. |
 
 ## `[api]`
 
@@ -107,16 +108,17 @@ Each entry in `users` (inline or in `users_file`) uses the following fields:
 | `allowed_cidrs` | array of strings | `[]` | If non-empty, peer IP must match at least one CIDR. |
 | `denied_cidrs` | array of strings | `[]` | Checked before `allowed_cidrs`; matching IPs are always denied. |
 | `virtual_folders` | array of tables | `[]` | Extra directory mounts inside the user's virtual tree. |
+| `acl_rules` | array of tables | `[]` | Per-path glob rules with `pattern`, `allow`, and `deny` token lists. Compiled into linear-time `O(n)` ASCII NFAs where `deny` always wins. |
 | `quota` | table | all `0` | Per-user storage and bandwidth limits (`0` means unlimited). |
 
-Example `users.toml` entry with a virtual folder and quota:
+Example `users.toml` entry with a virtual folder, ACL rule, and quota:
 
 ```toml
 [[users]]
-username = "deploy"
+username = "alice"
 enabled = true
-home_dir = "/var/lib/bilby-ftpd/data/deploy"
-public_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey deploy@workstation"]
+home_dir = "/var/lib/bilby-ftpd/data/alice"
+public_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey alice@workstation"]
 permissions = ["list", "download", "upload", "create_dirs", "overwrite"]
 allowed_cidrs = ["198.51.100.0/24"]
 denied_cidrs = ["198.51.100.99/32"]
@@ -125,6 +127,11 @@ denied_cidrs = ["198.51.100.99/32"]
 virtual_path = "/shared"
 physical_path = "/var/lib/bilby-ftpd/shared"
 permissions = ["list", "download"]
+
+[[users.acl_rules]]
+pattern = "/private/**"
+allow = []
+deny = ["download", "upload", "delete"]
 
 [users.quota]
 max_bytes = 1073741824
@@ -135,7 +142,9 @@ download_bandwidth_kbps = 0
 
 `virtual_folders` accepts `virtual_path` (required), `physical_path` (required), and `permissions` (default `["list", "download"]`).
 
-`quota` accepts `max_bytes`, `max_files`, `upload_bandwidth_kbps`, and `download_bandwidth_kbps`. Every field defaults to `0` (unlimited). Note that `upload_bandwidth_kbps` and `download_bandwidth_kbps` are parsed in `QuotaConfig` but not yet wired into `bilby-sftp` or `bilby-ftp` transfer loops.
+`acl_rules` entries accept `pattern` (glob string), `allow` (permission token array), and `deny` (permission token array).
+
+`quota` accepts `max_bytes`, `max_files`, `upload_bandwidth_kbps`, and `download_bandwidth_kbps`. Every field defaults to `0` (unlimited). `SftpBandwidthThrottle` enforces upload and download limits in `bilby-sftp`.
 
 ## Permission Tokens and ACL Semantics
 
@@ -155,7 +164,7 @@ download_bandwidth_kbps = 0
 | `chmod` | `1 << 8` | Change file mode bits. |
 | `symlink`, `create_symlinks` | `1 << 9` | Create symlinks. |
 
-In `bilby-core`, `CompiledAclRule` compiles glob patterns into linear-time `O(n)` ASCII NFAs via `bilby-math::matchers` (256-byte pattern limit, 64 KiB NFA limit) to prevent regex denial-of-service. When evaluating rules, all matching `allow` bits accumulate, all matching `deny` bits accumulate, and `deny` always wins over `allow`. At runtime, `bilby-sftp` and `bilby-ftp` currently pass an empty `acl_rules` slice, so base user and virtual-folder permissions apply.
+In `bilby-core`, `CompiledAclRule` compiles TOML `acl_rules` glob patterns into linear-time `O(n)` ASCII NFAs via `bilby-math::matchers` (256-byte pattern limit, 64 KiB NFA limit) to prevent regex denial-of-service. When evaluating rules, all matching `allow` bits accumulate, all matching `deny` bits accumulate, and `deny` always wins over `allow`.
 
 ## IP CIDR Rules and Password Verification
 

@@ -147,7 +147,7 @@ Three details matter when reading those numbers:
 | Open-file limit (`ulimit -n`) | OS default (often `1024`) | Raise `nofile` (for example `ulimit -n 65536` or `LimitNOFILE=65536` in systemd) when serving more than a few hundred concurrent SFTP or FTPS sessions. |
 | Storage `fsync` latency | Filesystem dependent | Small-file write throughput tracks disk flush latency because atomic uploads call `sync_all()` before renaming into place. Fast NVMe storage helps metadata-heavy workloads more than extra CPU cores. |
 | `defender.max_tracked_ips` | `16,384` (`64` to `262,144`) | Leave the default for normal servers. Raise it only if you need wider ban tracking against distributed botnets and have spare RAM. |
-| Loopback exemption | Built-in (`127.0.0.1/8`, `::1/128`) | Loopback is always exempt via the built-in loopback guard so local health checks, monitoring probes, and admin scripts cannot lock themselves out. Custom `defender.exempt_cidrs` entries are not yet wired into `DefenderPolicy` in v0.1.0. |
+| Loopback exemption | Built-in (`127.0.0.1/8`, `::1/128`) | `defender.exempt_cidrs` is wired into `DefenderPolicy` at startup, with `127.0.0.1/8` and `::1/128` exempt by default so local health checks, monitoring probes, and admin scripts cannot lock themselves out. |
 
 ## See Also
 

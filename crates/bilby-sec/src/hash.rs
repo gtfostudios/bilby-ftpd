@@ -1,7 +1,7 @@
 //! Public-safe, `#![forbid(unsafe_code)]` cryptographic digest and RFC 2104 HMAC helpers.
 //!
 //! Provides standard MD5, SHA-1, SHA-256, and HMAC-SHA256 primitives plus lowercase hex encoding
-//! so GTFO Rust services and CLIs never duplicate hash boilerplate or hand-rolled hex loops.
+//! so Rust services and CLIs never duplicate hash boilerplate or hand-rolled hex loops.
 
 use std::io::Read;
 

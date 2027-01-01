@@ -2,7 +2,22 @@
 
 This guide walks through building `bilby-ftpd` from source, generating a minimal TOML configuration with one user, starting the daemon on non-privileged ports, and running a quick smoke check.
 
-## Minimal Working Setup
+## Linux Packages (`.deb` and `.rpm`)
+
+Download the matching `amd64` or `arm64` package from [GitHub Releases](https://github.com/gtfostudios/bilby-ftpd/releases), verify `SHA256SUMS`, and install with your package manager:
+
+```sh
+# Debian / Ubuntu
+sudo apt install ./bilby-ftpd_0.1.0-1_amd64.deb
+# or: sudo dpkg -i ./bilby-ftpd_0.1.0-1_amd64.deb
+
+# RHEL / Fedora / Rocky / Alma
+sudo dnf install ./bilby-ftpd-0.1.0-1.x86_64.rpm
+```
+
+The packages install `/usr/bin/bilby-ftpd`, `/lib/systemd/system/bilby-ftpd.service`, and `/etc/bilby-ftpd/bilby-ftpd.toml`.
+
+## Build from Source
 
 Build the release binary from the repository root (requires Rust 1.88 or newer):
 

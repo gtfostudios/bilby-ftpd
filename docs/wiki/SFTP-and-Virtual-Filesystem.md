@@ -68,8 +68,12 @@ The server advertises these extensions in `SSH_FXP_VERSION`:
 | `fsync@openssh.com` | `1` | Flushes the write buffer and calls `sync_all()` on an open file handle. |
 | `limits@openssh.com` | `1` | Returns `MAX_PACKET_LEN`, `MAX_IO_LEN` (read), `MAX_IO_LEN` (write), and `MAX_OPEN_HANDLES`. |
 | `copy-data` | `1` | Server-side copy between two distinct open handles, capped at `16 MiB` per request. |
+| `hardlink@openssh.com` | `1` | Creates a hard link inside the confined VFS when the caller holds `write`/`upload` and `overwrite` permissions. |
+| `statvfs@openssh.com` | `2` | Returns filesystem block/inode statistics via safe `rustix` on Unix; returns `SSH_FX_OP_UNSUPPORTED` on Windows. |
 
-`hardlink` and `statvfs` extensions are not implemented yet and return `SSH_FX_OP_UNSUPPORTED` (`8`).
+### PROXY Protocol v1/v2
+
+When `trusted_proxy_cidrs` is configured in `bilby-ftpd.toml`, `bilby-sftp` parses HAProxy PROXY Protocol v1/v2 headers from matching proxy peers via `bilby-net::proxy` before starting the SSH2 handshake, so Defender attributes real client IPs.
 
 ### SSH2 Cryptography and Subsystem Surface
 
@@ -99,7 +103,7 @@ Base permissions come from the user's `permissions` list (or each virtual folder
 
 Path ACL evaluation (`bilby-core::acl`) compiles glob patterns into linear-time `O(n)` NFAs via `bilby-math::matchers` (max `256` bytes per pattern, `64 KiB` NFA state cap) to prevent ReDoS. Evaluation unions `allow` and `deny` across every matching rule and subtracts `deny` last, so deny always wins.
 
-The current SFTP and FTPS session builders enforce base user permissions and per-mount permissions while passing an empty per-user `acl_rules` list. Path-level glob rules are supported directly in the `VirtualFs` engine API.
+Per-user TOML `acl_rules` are compiled into `CompiledAclRule` matchers at load time and enforced by `VirtualFs` alongside base user permissions and per-mount permissions.
 
 `QuotaTracker` tracks `max_bytes` and `max_files` (`0` means unlimited). Limits are checked on `OPEN` (for newly created files), on every `WRITE` chunk, and on FTPS `STOR`. Usage increments when an upload commits on `CLOSE` and decrements on `remove_file`.
 

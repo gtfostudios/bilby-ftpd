@@ -1149,8 +1149,8 @@ mod tests {
 
     #[test]
     fn verifies_apr1_sha1_sha256_and_digest_nonces() {
-        let apr = compute_apr1_md5(b"gtfo-secret", b"Salt1234");
-        assert!(verify_passfile_hash("gtfo-secret", &apr));
+        let apr = compute_apr1_md5(b"test-secret", b"Salt1234");
+        assert!(verify_passfile_hash("test-secret", &apr));
         assert!(!verify_passfile_hash("wrong", &apr));
 
         let s1 = hash_passfile_sha1("password");

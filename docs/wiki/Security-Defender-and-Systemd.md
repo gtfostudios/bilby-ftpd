@@ -44,7 +44,7 @@ Path ACL matching compiles glob patterns through `bilby-math::matchers` (`compil
 
 Authentication compares credentials and SSH public keys in constant time (`bilby_sec::ct::ct_eq_str`). Failed checks return an opaque `AuthResult::Denied` to avoid user enumeration. Per-user CIDR filtering checks `denied_cidrs` before `allowed_cidrs` and fails closed on any malformed CIDR entry.
 
-Password hashing uses salted Argon2id PHC strings (`$argon2id$...`) via `bilby-ftpd hash-password`. For migrated accounts, `verify_password` also accepts legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` hashes through constant-time verifiers. Plaintext FTP is disabled by default (`allow_plaintext_ftp = false`). FTPS uses `rustls` with `with_safe_default_protocol_versions()` (TLS 1.3 and TLS 1.2) and enforces `PASV` peer-IP equality; `require_tls_session_resumption` defaults to `true` in config policy, though `execute_data_transfer` does not yet separately reject non-resumed data-channel TLS handshakes. Active mode (`PORT`/`EPRT`) is off by default with bounce and bogon/SSRF checks (`is_safe_active_data_target`).
+Password hashing uses salted Argon2id PHC strings (`$argon2id$...`) via `bilby-ftpd hash-password`. For migrated accounts, `verify_password` also accepts legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` hashes through constant-time verifiers. Plaintext FTP is disabled by default (`allow_plaintext_ftp = false`). FTPS uses `rustls` with `with_safe_default_protocol_versions()` (TLS 1.3 and TLS 1.2), enforces `PASV` peer-IP equality, and configures `ServerSessionMemoryCache` and `Ticketer` for TLS session resumption (`require_tls_session_resumption = true` rejects non-resumed data-channel handshakes). Active mode (`PORT`/`EPRT`) is off by default with bounce and bogon/SSRF checks (`is_safe_active_data_target`).
 
 SFTP negotiates hybrid post-quantum key exchange (`mlkem768x25519-sha256` for OpenSSH 10+ and `sntrup761x25519-sha512@openssh.com` for OpenSSH 9.x) with `curve25519-sha256` fallback and Terrapin strict-KEX (`CVE-2023-48795`).
 
@@ -71,7 +71,7 @@ exempt_cidrs = ["127.0.0.1/8", "::1/128"]
 | `observation_window_secs` | `900` | Window (seconds) after which an unbanned host's score resets to `0`. |
 | `ban_duration_secs` | `1800` | Base ban duration (seconds) for the first offense. |
 | `max_tracked_ips` | `16384` | Hard memory cap, clamped to `64..=262144` in `Defender::new()`. |
-| `exempt_cidrs` | `["127.0.0.1/8", "::1/128"]` | Config list for exempt CIDRs. Note that `main.rs` currently constructs `DefenderPolicy` with `Default::default()` loopback exemption. |
+| `exempt_cidrs` | `["127.0.0.1/8", "::1/128"]` | CIDRs exempt from banning, wired directly into `DefenderPolicy` at startup. |
 
 Repeat offenses apply exponential backoff capped at `8x` the base ban duration:
 
@@ -93,7 +93,7 @@ curl -sf -X DELETE http://127.0.0.1:8090/api/v1/defender/hosts/203.0.113.42 -H "
 
 ## Bandwidth Limiter (GCRA)
 
-`BandwidthLimiter` in `bilby-defender` wraps `bilby_net::ratelimit::GcraLimiter::check_n` to throttle per-user byte throughput (`bytes_per_sec` sustained rate, `burst_bytes` burst allowance, and a bounded `max_tracked_users` table). User quota config keys `upload_bandwidth_kbps` and `download_bandwidth_kbps` (`0` = unlimited) define per-account limits in KiB/s, though `bilby-sftp` and `bilby-ftp` do not yet wire `BandwidthLimiter` into transfer loops.
+`BandwidthLimiter` in `bilby-defender` wraps `bilby_net::ratelimit::GcraLimiter::check_n` to throttle per-user byte throughput (`bytes_per_sec` sustained rate, `burst_bytes` burst allowance, and a bounded `max_tracked_users` table). User quota config keys `upload_bandwidth_kbps` and `download_bandwidth_kbps` (`0` = unlimited) define per-account limits in KiB/s and are enforced in `bilby-sftp` via `SftpBandwidthThrottle`.
 
 ## Systemd Unit Hardening and Reloads
 
