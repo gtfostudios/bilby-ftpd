@@ -13,6 +13,7 @@
 - [[FTPS and TLS|FTPS-and-TLS]]
 - [[Admin API and Metrics|Admin-API-and-Metrics]]
 - [[Security, Defender, and Systemd|Security-Defender-and-Systemd]]
+- [[Benchmarks and Performance|Benchmarks-and-Performance]]
 - [[Troubleshooting and FAQ|Troubleshooting-and-FAQ]]
 
 ### Repository Docs

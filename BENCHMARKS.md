@@ -1,39 +1,140 @@
 # `bilby-ftpd` Benchmarks
 
-All measurements are raw, reproducible, and captured with identical hardware and workload methodology.
+All measurements are raw, reproducible, and captured with real release binaries. We split results into two hardware profiles: an ARM64 Raspberry Pi 5 oracle for head-to-head idle footprint against SFTPGo, and an x86_64 Linux workstation running all four `bilby-bench` workload suites.
 
-## Hardware Profile (ARM64 Edge Oracle)
-- **Host**: Raspberry Pi 5 (`aarch64`)
-- **CPU**: 4x ARM Cortex-A76
-- **RAM**: 7.7 GiB
-- **Kernel**: Linux `7.0.0-1024-raspi`
+## Hardware Profile 1: ARM64 Edge Oracle (Raspberry Pi 5)
 
-## Head-to-Head Footprint & Throughput (Raspberry Pi 5 `aarch64`)
+- Host: Raspberry Pi 5 (`aarch64`)
+- CPU: 4x ARM Cortex-A76
+- RAM: 7.7 GiB
+- Kernel: Linux `7.0.0-1024-raspi`
+- Date captured: `2026-12-26`
 
-Captured `2026-12-26` on identical hardware (Raspberry Pi 5, 4x Cortex-A76, 7.7 GiB RAM, Linux `7.0.0-1024-raspi`):
+### Head-to-Head Idle Footprint vs SFTPGo
 
 | Server | Version | Lang | Binary Size | Idle `VmRSS` | Idle `Pss` | Private (`Anon+Swap`) | Peak `VmHWM` | Threads | `VmSize` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **SFTPGo** *(live oracle)* | `2.7.6` | Go | `50.72 MiB` | `24.85 MiB` | `23.46 MiB` | `25.61 MiB` (`12.96 + 12.65` swap) | `59.69 MiB` | `10` | `1.89 GiB` |
-| **bilby-ftpd** *(v0.1.0 initial)* | `0.1.0` | Rust | `5.32 MiB` | `13.03 MiB` | `11.39 MiB` | `8.41 MiB` (`0` swap) | `15.60 MiB` | `5` | `275 MiB` |
-| **bilby-ftpd** *(v0.1.0 tuned + fat LTO)* | `0.1.0` | Rust | **`5.07 MiB`** *(10.0× smaller)* | **`8.09 MiB`** *(3.1× lower)* | **`6.52 MiB`** *(3.6× lower)* | **`4.36 MiB`** (`0` swap — **5.9× lower**) | **`10.39 MiB`** *(5.7× lower)* | **`3`** *(3.3× fewer)* | **`139 MiB`** *(13.9× smaller)* |
+| SFTPGo (live oracle) | `2.7.6` | Go | `50.72 MiB` | `24.85 MiB` | `23.46 MiB` | `25.61 MiB` (`12.96 + 12.65` swap) | `59.69 MiB` | `10` | `1.89 GiB` |
+| `bilby-ftpd` (v0.1.0 initial) | `0.1.0` | Rust | `5.32 MiB` | `13.03 MiB` | `11.39 MiB` | `8.41 MiB` (`0` swap) | `15.60 MiB` | `5` | `275 MiB` |
+| `bilby-ftpd` (v0.1.0 tuned + fat LTO) | `0.1.0` | Rust | **`5.07 MiB`** (10.0x smaller) | **`8.09 MiB`** (3.1x lower) | **`6.52 MiB`** (3.6x lower) | **`4.36 MiB`** (`0` swap, 5.9x lower) | **`10.39 MiB`** (5.7x lower) | **`3`** (3.3x fewer) | **`139 MiB`** (13.9x smaller) |
 
-### Live Raspberry Pi 5 (`aarch64`) Encrypted SFTP Streaming Benchmark (16 MiB Random Payload)
-Measured end-to-end with hybrid post-quantum KEX (`mlkem768x25519-sha256` / `sntrup761x25519`), Ed25519 pubkey auth, `cap-std` `openat2(RESOLVE_BENEATH)`, `bilby-net::tune` 4 MiB kernel socket buffers, atomic `fsync` + rename, and SHA-256 byte-exact verification:
-- **OpenSSH `sftp` (idle Pi 5)**:
-  - **Upload (16 MiB atomic staged)**: `753.9 ms` (`21.2 MiB/s`) → `479.6 ms` (`33.4 MiB/s`) → **`424.1 ms` (`37.7 MiB/s`, +78% faster)**
-  - **Download (16 MiB)**: `579.4 ms` (`27.6 MiB/s`) → **`404.5 ms` (`39.6 MiB/s`, +43% faster)**
-- **`wallaby-rd` `wcp --sftp` (`64-deep × 255 KiB` pipelined pure-Rust client, measured under heavy Pi 5 CPU contention loadavg `16.27`)**:
-  - **Upload (16 MiB atomic staged)**: **`443.4 ms` (`36.1 MiB/s`)**
-  - **Download (16 MiB)**: **`390.9 ms` (`40.9 MiB/s`)**
-- **Post-transfer `VmRSS` / `VmHWM` (idle Pi 5)**: **`10.41 MiB` / `14.41 MiB`** (`3` threads)
+Honest trade-off: SFTPGo ships a web admin UI, event-driven workflow automation, and built-in cloud object-storage backends (S3, GCS, Azure Blob). `bilby-ftpd` focuses strictly on local/POSIX virtual filesystems, low memory overhead, and `#![forbid(unsafe_code)]`.
 
-### Cross-Platform Binary Sizes (Fat LTO, Stripped)
-- `aarch64-unknown-linux-gnu` (Pi 5 release): **`5.4 MB`**
-- `x86_64-unknown-linux-gnu` (Desktop/MSI release): **`6.9 MB`**
+### Live Encrypted SFTP Streaming (16 MiB Random Payload)
 
-## Planned Workload Benchmarks (Phase 2–5)
-1. **Small-file metadata storm**: 10,000 `stat` / `readdir` / 4 KiB `put` ops across 32 concurrent clients (ops/s, p50/p95/p99 latency, CPU ms, peak RSS).
-2. **Large-file streaming**: 1 GiB sequential upload & download over SFTP and FTPS TLS 1.3 (MiB/s, CPU % per GiB/s, peak RSS).
-3. **Connection concurrency**: 100 & 500 idle authenticated sessions (`Pss` per connection, latency under load).
-4. **Defender stress**: 5,000 auth-failure attempts/sec from rotating IPs (memory bound verification, zero OOM, valid-user p99 unaffected).
+Measured end-to-end on the Raspberry Pi 5 with hybrid post-quantum KEX (`mlkem768x25519-sha256` / `sntrup761x25519`), Ed25519 pubkey auth, `cap-std` `openat2(RESOLVE_BENEATH)`, 4 MiB kernel socket buffers, atomic `fsync` plus rename, and SHA-256 byte-exact verification.
+
+| Client | Direction | Elapsed | Throughput | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| OpenSSH `sftp` | Upload (atomic staged) | `424.1 ms` | `37.7 MiB/s` | Tuned from initial `753.9 ms` (`21.2 MiB/s`) and `479.6 ms` (`33.4 MiB/s`) |
+| OpenSSH `sftp` | Download | `404.5 ms` | `39.6 MiB/s` | Tuned from initial `579.4 ms` (`27.6 MiB/s`) |
+| Pipelined Rust SFTP (`64-deep x 255 KiB`) | Upload (atomic staged) | `443.4 ms` | `36.1 MiB/s` | Captured under Pi 5 loadavg `16.27` |
+| Pipelined Rust SFTP (`64-deep x 255 KiB`) | Download | `390.9 ms` | `40.9 MiB/s` | Captured under Pi 5 loadavg `16.27` |
+
+Post-transfer footprint on the idle Pi 5 was `10.41 MiB` `VmRSS` and `14.41 MiB` `VmHWM` across `3` threads.
+
+### Cross-Platform Stripped Binary Sizes (Fat LTO)
+
+- `aarch64-unknown-linux-gnu`: `5.4 MB` (`5.07 MiB`)
+- `x86_64-unknown-linux-gnu`: `7.3 MB` (`7.01 MiB`, `7,346,448` B)
+
+## Hardware Profile 2: x86_64 Linux Workload Suite
+
+All four `bilby-bench` workloads were executed against release `target/release/bilby-ftpd` v0.1.0 with `ulimit -n 65536` (default soft limit was `1024`).
+
+- CPU: `Intel(R) Core(TM) i9-14900K` (32 logical CPUs)
+- RAM: `47.0 GiB`
+- OS / Kernel: Linux `x86_64`, `6.18.58.1-microsoft-standard-WSL2`
+- Filesystems: `/var/tmp` (`ext4`, durable `fsync` run) and `/dev/shm` (`tmpfs`, ceiling run)
+- Tooling: `rustc 1.93.1`, `OpenSSH 10.2p1`, `OpenSSL 3.5.5`
+- Open-file limit: `65536`
+
+### Idle Baseline (`bilby-ftpd` v0.1.0, `x86_64`)
+
+| Binary Size | `VmRSS` | `Pss` | Private (`Clean+Dirty+Swap`) | `VmHWM` | `VmSize` | Threads |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `7,346,448` B (`7.01 MiB`) | `7,028 KiB` (`6.86 MiB`) | `4,579 KiB` (`4.47 MiB`) | `4,504 KiB` (`4.40 MiB`, `0` swap) | `7,028 KiB` (`6.86 MiB`) | `143,572 KiB` (`140.2 MiB`) | `3` |
+
+### Workload 1: Small-File Metadata Storm
+
+10,000 SFTP operations across 32 concurrent clients: 4,000 `stat`, 2,000 `readdir`, and 4,000 4 KiB atomic `put` operations (stage temp file, `sync_all()`, rename).
+
+| Storage | Wall ms | Throughput | Server CPU | `stat` p50 / p95 / p99 (ms) | `readdir` p50 / p95 / p99 (ms) | `put_4k` p50 / p95 / p99 (ms) | Aggregate p50 / p95 / p99 (ms) | Peak `VmHWM` | Post `Pss` |
+| :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- | ---: | ---: |
+| `ext4` (`/var/tmp`, `fsync`) | `11,680.6` | **`856.1 ops/s`** | `690 ms` | `0.194 / 0.338 / 0.438` | `1.742 / 2.240 / 28.390` | `91.178 / 117.888 / 129.651` | `1.742 / 109.699 / 122.993` | `11,088 KiB` (`10.83 MiB`) | `8,607 KiB` (`8.41 MiB`) |
+| `tmpfs` (`/dev/shm`) | `253.5` | **`39,446.5 ops/s`** | `410 ms` | `0.225 / 0.401 / 1.752` | `1.665 / 2.076 / 2.294` | `0.661 / 0.853 / 3.143` | `0.606 / 1.873 / 2.331` | `10,900 KiB` (`10.64 MiB`) | `8,458 KiB` (`8.26 MiB`) |
+
+On durable `ext4`, `put_4k` latency is dominated by real per-file `sync_all()` plus atomic rename durability (server CPU used only `690 ms` out of `11.68 s` wall time). `stat` remained sub-millisecond at p99 (`0.438 ms`, max `0.755 ms`). Running the same mix on `tmpfs` shows the daemon protocol and Tokio ceiling at `39,446.5 ops/s`.
+
+### Workload 2: 1 GiB Sequential Streaming (`ext4` `/var/tmp`)
+
+Every transfer moves `1,073,741,824` bytes (1 GiB) with deterministic, chunk-boundary-invariant byte-exact verification.
+
+| Protocol / Client | Direction | Wall ms | Throughput | Server CPU | CPU % per GiB/s | Post `VmRSS` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| SFTP (`64-deep x 255 KiB`, `russh`) | Upload | `555.9` | **`1,842.1 MiB/s`** | `650 ms` | `65.0%` | `18,576 KiB` (`18.14 MiB`) |
+| SFTP (`64-deep x 255 KiB`, `russh`) | Download | `588.6` | **`1,739.6 MiB/s`** | `620 ms` | `62.0%` | `22,064 KiB` (`21.55 MiB`) |
+| OpenSSH `sftp` `10.2p1` | Upload | `1,529.9` | **`669.3 MiB/s`** | `1,210 ms` | `121.0%` | `23,560 KiB` (`23.01 MiB`) |
+| OpenSSH `sftp` `10.2p1` | Download | `1,310.6` | **`781.3 MiB/s`** | `1,010 ms` | `101.0%` | `22,208 KiB` (`21.69 MiB`) |
+| Explicit FTPS (`TLSv1_3`, `rustls`) | Upload | `623.4` | **`1,642.6 MiB/s`** | `480 ms` | `48.0%` | `22,612 KiB` (`22.08 MiB`) |
+| Explicit FTPS (`TLSv1_3`, `rustls`) | Download | `405.3` | **`2,526.5 MiB/s`** | `300 ms` | `30.0%` | `22,612 KiB` (`22.08 MiB`) |
+
+Overall streaming peak `VmRSS` was `23,560 KiB` (`23.01 MiB`) and peak `VmHWM` was `41,084 KiB` (`40.12 MiB`) across `3` threads. Honest trade-off: OpenSSH `sftp` runs slower (`669.3` to `781.3 MiB/s`) than the 64-deep pipelined client because of its smaller default packet/request queue, and FTPS TLS 1.3 beats both on download CPU efficiency because it avoids SSH framing overhead.
+
+### Workload 3: Connection Concurrency (100 and 500 Idle Authenticated SFTP Sessions)
+
+| Tier | `Pss` | `VmRSS` | `Pss` / conn | `VmRSS` / conn | Threads |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Baseline idle (0 sessions) | `4,622 KiB` (`4.51 MiB`) | `7,100 KiB` (`6.93 MiB`) | n/a | n/a | `3` |
+| 100 idle authenticated sessions | `11,386 KiB` (`11.12 MiB`) | `13,864 KiB` (`13.54 MiB`) | `67.64 KiB` | `67.64 KiB` | `3` |
+| 500 idle authenticated sessions | `34,430 KiB` (`33.62 MiB`) | `36,908 KiB` (`36.04 MiB`) | **`59.62 KiB`** | **`59.62 KiB`** | `3` |
+
+Probe latency from a separate client while all 500 sessions stayed open:
+
+| Probe Op | Count | min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stat` | `100` | `0.078` | `0.100` | `0.122` | `0.143` | `0.225` |
+| `put_4k` (atomic `fsync` + rename) | `20` | `2.587` | `3.566` | `3.790` | `4.077` | `4.077` |
+
+### Workload 4: Defender Rotating-IP Stress
+
+**Layer A: Direct `bilby_defender::Defender` engine** (`max_tracked_ips = 16,384`, empty exempt list, rotating public IPv4 and IPv6 addresses):
+
+| Mode | Events | Wall ms | Throughput | `tracked_count` | Valid-IP `is_banned` checks | p50 (us) | p99 (us) | max (us) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sustained (paced at 5,500/s) | `25,000` | `4,538.3` | `5,508.7 ops/s` | `16,384 / 16,384` | `100,000` | `0` | `0` | `41` |
+| Burst (unthrottled) | `100,000` | `23.73` | `4,213,511 ops/s` | `16,384 / 16,384` | `72,526` | `0` | `1` | `51` |
+
+Across all 125,000 rotating IP events, harness RSS moved by only `+932 KiB` (`81,556 KiB` to `82,488 KiB`), with `tracked_count` strictly capped at `16,384` by the O(1) amortized FIFO eviction queue.
+
+**Layer B: Live daemon under concurrent bad-auth flood** (16 FTPS TLS 1.3 workers plus 16 SFTP workers sending bad credentials; valid probe runs on loopback, which is exempt by default):
+
+- Flood attempts completed during the `168.2 ms` probe window: `3,966` (`FTPS = 3,950`, `SFTP = 16`, `23,574.3 attempts/s`). SFTP completed 16 attempts because `russh` enforces an `auth_rejection_time_initial` anti-timing delay of `250 ms`.
+- Valid-user 500 `stat` baseline: p50 `0.082 ms`, p95 `0.106 ms`, p99 `0.147 ms`, max `0.186 ms`.
+- Valid-user 500 `stat` under flood: p50 `0.326 ms`, p95 `0.534 ms`, p99 `0.632 ms`, max `0.913 ms`.
+- Server memory before flood: `VmRSS 8,092 KiB` / `Pss 5,583 KiB`.
+- Server memory after flood: `VmRSS 11,204 KiB` / `VmHWM 11,204 KiB` / `Pss 8,695 KiB` (`3` threads).
+
+## Reproducing These Benchmarks
+
+Build both release binaries (`bilby-bench` lives in the workspace and is omitted from `default-members` so normal builds stay lean):
+
+```bash
+cargo build --release -p bilby-ftpd -p bilby-bench
+```
+
+Raise the soft open-file limit so the 500-session concurrency tier does not hit the common `1024` fd default, then run the full suite against durable disk and the metadata ceiling against `tmpfs`:
+
+```bash
+ulimit -n 65536
+./target/release/bilby-bench --bin ./target/release/bilby-ftpd --workload all --data-dir /var/tmp --json
+./target/release/bilby-bench --bin ./target/release/bilby-ftpd --workload metadata --data-dir /dev/shm --json
+```
+
+Supported flags for `bilby-bench`:
+
+- `--bin <path>` sets the path to the `bilby-ftpd` binary (default `target/release/bilby-ftpd`).
+- `--workload all|metadata|streaming|concurrency|defender` selects one suite or all four.
+- `--data-dir <path>` chooses the storage mount for test files (use a real disk for durable results or `/dev/shm` for `tmpfs` ceiling tests).
+- `--json` prints machine-readable JSON with raw Linux `/proc/<pid>` snapshots.
+- `--skip-openssh` omits the OpenSSH `sftp` subprocess comparison during the streaming workload.

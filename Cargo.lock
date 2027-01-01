@@ -160,6 +160,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bilby-bench"
+version = "0.1.0"
+dependencies = [
+ "bilby-core",
+ "bilby-defender",
+ "bilby-math",
+ "bilby-net",
+ "bilby-sec",
+ "bilby-sftp",
+ "rand",
+ "russh",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "bilby-core"
 version = "0.1.0"
 dependencies = [

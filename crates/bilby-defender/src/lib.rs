@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -52,12 +52,18 @@ impl Default for DefenderPolicy {
     }
 }
 
+#[derive(Debug)]
+struct DefenderState {
+    hosts: HashMap<IpAddr, HostState>,
+    order: VecDeque<(IpAddr, Instant)>,
+}
+
 /// OOM-bounded adaptive brute-force/DoS ban engine with IPv4-mapped IPv6 normalization
 /// and exponential backoff on repeat offenses.
 #[derive(Debug)]
 pub struct Defender {
     policy: DefenderPolicy,
-    hosts: Mutex<HashMap<IpAddr, HostState>>,
+    state: Mutex<DefenderState>,
 }
 
 impl Defender {
@@ -69,8 +75,17 @@ impl Defender {
                 max_tracked_ips: cap,
                 ..policy
             },
-            hosts: Mutex::new(HashMap::with_capacity(cap.min(256))),
+            state: Mutex::new(DefenderState {
+                hosts: HashMap::with_capacity(cap.min(256)),
+                order: VecDeque::with_capacity(cap.min(256)),
+            }),
         }
+    }
+
+    /// Returns the number of currently tracked host entries.
+    #[must_use]
+    pub fn tracked_count(&self) -> usize {
+        self.state.lock().map_or(0, |s| s.hosts.len())
     }
 
     /// Returns `true` if `ip` is currently banned.
@@ -81,10 +96,12 @@ impl Defender {
             return false;
         }
         let now = Instant::now();
-        let Ok(map) = self.hosts.lock() else {
+        let Ok(state) = self.state.lock() else {
             return false;
         };
-        map.get(&norm)
+        state
+            .hosts
+            .get(&norm)
             .and_then(|st| st.banned_until)
             .is_some_and(|until| until > now)
     }
@@ -97,32 +114,38 @@ impl Defender {
             return false;
         }
         let now = Instant::now();
-        let Ok(mut map) = self.hosts.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
 
-        // OOM guard: prune expired entries before inserting a new IP.
-        if !map.contains_key(&norm) && map.len() >= self.policy.max_tracked_ips {
-            map.retain(|_, st| {
-                st.banned_until.is_some_and(|u| u > now)
-                    || now.duration_since(st.window_start) < self.policy.observation_window
-            });
-            if map.len() >= self.policy.max_tracked_ips {
-                if let Some(evict) = map
-                    .iter()
-                    .min_by_key(|(_, st)| st.window_start)
-                    .map(|(k, _)| *k)
+        // 1. OOM guard: evict oldest matching entry from the FIFO queue in O(1) amortized.
+        let is_new = !state.hosts.contains_key(&norm);
+        if is_new && state.hosts.len() >= self.policy.max_tracked_ips {
+            while state.hosts.len() >= self.policy.max_tracked_ips {
+                let Some((candidate_ip, queued_at)) = state.order.pop_front() else {
+                    break;
+                };
+                if state
+                    .hosts
+                    .get(&candidate_ip)
+                    .is_some_and(|st| st.window_start == queued_at)
                 {
-                    map.remove(&evict);
+                    state.hosts.remove(&candidate_ip);
+                    break;
                 }
             }
         }
 
-        let entry = map.entry(norm).or_insert(HostState {
-            score: 0,
-            window_start: now,
-            banned_until: None,
-            offenses: 0,
+        // 2. Insert or update host state, keeping `order` aligned with `window_start`.
+        let mut queue_push = false;
+        let entry = state.hosts.entry(norm).or_insert_with(|| {
+            queue_push = true;
+            HostState {
+                score: 0,
+                window_start: now,
+                banned_until: None,
+                offenses: 0,
+            }
         });
 
         if now.duration_since(entry.window_start) >= self.policy.observation_window
@@ -130,10 +153,11 @@ impl Defender {
         {
             entry.score = 0;
             entry.window_start = now;
+            queue_push = true;
         }
 
         entry.score = entry.score.saturating_add(points);
-        if entry.score >= self.policy.ban_threshold {
+        let triggered = if entry.score >= self.policy.ban_threshold {
             entry.offenses = entry.offenses.saturating_add(1);
             // Exponential backoff capped at 8x base_ban_duration.
             let mult = 1u32
@@ -141,28 +165,46 @@ impl Defender {
                 .unwrap_or(8);
             let dur = self.policy.base_ban_duration.saturating_mul(mult);
             entry.banned_until = Some(now + dur);
-            return true;
+            true
+        } else {
+            false
+        };
+
+        if queue_push {
+            state.order.push_back((norm, now));
+            // Compact stale queue entries only when queue grows past 2x capacity (O(1) amortized).
+            if state.order.len() > self.policy.max_tracked_ips.saturating_mul(2) {
+                let DefenderState { hosts, order } = &mut *state;
+                order.retain(|(q_ip, queued_at)| {
+                    hosts
+                        .get(q_ip)
+                        .is_some_and(|st| st.window_start == *queued_at)
+                });
+            }
         }
-        false
+
+        triggered
     }
 
     /// Manually unban an IP (used by `/api/v2/defender/hosts/{id}` and CLI).
     pub fn unban(&self, ip: IpAddr) -> bool {
         let norm = normalize_ip(ip);
-        let Ok(mut map) = self.hosts.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        map.remove(&norm).is_some()
+        state.hosts.remove(&norm).is_some()
     }
 
     /// List all currently banned hosts.
     #[must_use]
     pub fn list_banned_hosts(&self) -> Vec<BannedHost> {
         let now = Instant::now();
-        let Ok(map) = self.hosts.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        map.iter()
+        state
+            .hosts
+            .iter()
             .filter_map(|(ip, st)| {
                 let until = st.banned_until?;
                 if until <= now {
@@ -263,6 +305,34 @@ mod tests {
 
         assert!(defender.unban(v6_mapped));
         assert!(!defender.is_banned(v4));
+    }
+
+    #[test]
+    fn defender_rotating_ip_flood_stays_bounded_and_fast() {
+        let defender = Defender::new(DefenderPolicy {
+            max_tracked_ips: 16_384,
+            ..Default::default()
+        });
+        let valid_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+        let start = Instant::now();
+        for i in 0..50_000u32 {
+            // Use distinct public IPs in 203.0.0.0/8 (avoiding exempt loopback).
+            let b1 = ((i >> 16) & 0xff) as u8;
+            let b2 = ((i >> 8) & 0xff) as u8;
+            let b3 = (i & 0xff) as u8;
+            let ip = IpAddr::V4(Ipv4Addr::new(203, b1, b2, b3));
+            let _ = defender.record_violation(ip, 1);
+        }
+        let elapsed = start.elapsed();
+
+        assert!(defender.tracked_count() <= 16_384);
+        assert_eq!(defender.tracked_count(), 16_384);
+        assert!(!defender.is_banned(valid_ip));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "50k rotating-IP insertions took too long: {elapsed:?}"
+        );
     }
 
     #[test]

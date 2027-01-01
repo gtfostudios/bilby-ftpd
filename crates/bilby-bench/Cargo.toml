@@ -1,0 +1,29 @@
+[package]
+name = "bilby-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Reproducible benchmark harness for bilby-ftpd (metadata, streaming, concurrency, defender)"
+publish = false
+
+[[bin]]
+name = "bilby-bench"
+path = "src/main.rs"
+
+[dependencies]
+bilby-core = { workspace = true }
+bilby-defender = { workspace = true }
+bilby-math = { workspace = true }
+bilby-net = { workspace = true }
+bilby-sec = { workspace = true, features = ["fs"] }
+bilby-sftp = { workspace = true }
+rand = { workspace = true }
+russh = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["fs", "process"] }
+tokio-rustls = { workspace = true }

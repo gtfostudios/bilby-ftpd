@@ -20,7 +20,7 @@ Named after the Australian bilby — a nimble desert marsupial with a backward-f
 - `crates/bilby-ftpd` — Daemon entrypoint
 
 ## Documentation
-- [BENCHMARKS.md](BENCHMARKS.md) — Phase 0 baseline & head-to-head comparisons
+- [BENCHMARKS.md](BENCHMARKS.md) — ARM64 & x86_64 footprint, streaming, concurrency, and Defender benchmarks
 - [COMPATIBILITY.md](COMPATIBILITY.md) — RFC & protocol compatibility matrix
 - [SECURITY.md](SECURITY.md) — Threat model & mitigated CVE classes
 - [TESTING.md](TESTING.md) — Conformance, adversarial & differential test suites

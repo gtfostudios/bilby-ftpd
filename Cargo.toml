@@ -11,6 +11,7 @@ members = [
     "crates/bilby-ftp",
     "crates/bilby-api",
     "crates/bilby-ftpd",
+    "crates/bilby-bench",
 ]
 default-members = ["crates/bilby-ftpd"]
 

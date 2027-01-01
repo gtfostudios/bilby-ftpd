@@ -15,6 +15,7 @@ Operator guides, command reference, and configuration notes for `bilby-ftpd` v0.
 | Configure Explicit/Implicit FTPS, TLS session resumption, and passive ports | [[FTPS and TLS\|FTPS-and-TLS]] |
 | Call the admin REST API (`/api/v1` and `/api/v2`) and scrape Prometheus `/metrics` | [[Admin API and Metrics\|Admin-API-and-Metrics]] |
 | Tune Defender auto-bans, credentials, and systemd sandboxing | [[Security, Defender, and Systemd\|Security-Defender-and-Systemd]] |
+| Check measured footprint, throughput, concurrency, and `bilby-bench` usage | [[Benchmarks and Performance\|Benchmarks-and-Performance]] |
 | Diagnose TLS handshake errors, auth rejections, reloads, and port conflicts | [[Troubleshooting and FAQ\|Troubleshooting-and-FAQ]] |
 
 ## Repository Docs
@@ -36,4 +37,5 @@ These wiki pages focus on day-to-day setup and operations. Design specs, test pl
 
 - [[Getting Started|Getting-Started]]
 - [[Configuration and Users|Configuration-and-Users]]
+- [[Benchmarks and Performance|Benchmarks-and-Performance]]
 - [[bilby-ftpd|bilby-ftpd]]
