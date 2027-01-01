@@ -36,4 +36,4 @@
 ## Phase 5 — Head-to-Head Benchmarks & Public Release
 - [x] Cross-compile `aarch64` Pi 5 release binary (`5.32 MiB`) and capture apples-to-apples Pi 5 benchmarks vs live SFTPGo (`2.7.6`)
 - [x] Sync `BENCHMARKS.md`, `COMPATIBILITY.md`, `SECURITY.md`, `TODO.md`, `CHANGELOG.md` and pass `gitleaks` hygiene scan
-- [ ] Optional: add ProFTPD / Pure-FTPd / unFTP comparative rows in `BENCHMARKS.md` and publish public GitHub repository
+- [x] Optional: add ProFTPD / Pure-FTPd / unFTP comparative rows in `BENCHMARKS.md` and publish public GitHub repository

@@ -7,8 +7,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::RootCertStore;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -38,13 +39,101 @@ pub fn build_ftps_connector(cert_path: &Path) -> io::Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-/// Authenticated Explicit FTPS TLS 1.3 control session.
+/// Build an external-comparator `TlsConnector` that prefers TLS 1.3 and falls back to TLS 1.2
+/// (e.g. for servers such as unFTP v0.19.0 that reject TLS 1.3-only clients).
+/// Session resumption is enabled explicitly so control-to-data TLS session reuse works.
+pub fn build_external_ftps_connector(
+    ca_cert_path: Option<&Path>,
+    insecure: bool,
+) -> io::Result<TlsConnector> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(io::Error::other)?;
+
+    let mut cfg = if insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+            .with_no_client_auth()
+    } else {
+        let cert_path = ca_cert_path.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--ca-cert is required unless --insecure is set",
+            )
+        })?;
+        let cert_file = File::open(cert_path)?;
+        let mut reader = BufReader::new(cert_file);
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut reader).collect::<Result<_, _>>()?;
+        let mut roots = RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert).map_err(io::Error::other)?;
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Authenticated Explicit FTPS control session.
 pub struct FtpsClient {
     ctrl: AsyncBufReader<TlsStream<TcpStream>>,
     connector: TlsConnector,
     peer_ip: IpAddr,
     server_name: ServerName<'static>,
     tls_version: String,
+    tls_cipher: String,
 }
 
 impl FtpsClient {
@@ -73,6 +162,12 @@ impl FtpsClient {
             .protocol_version()
             .map(|v| format!("{v:?}"))
             .unwrap_or_else(|| "unknown".to_owned());
+        let cipher = tls_stream
+            .get_ref()
+            .1
+            .negotiated_cipher_suite()
+            .map(|c| format!("{:?}", c.suite()))
+            .unwrap_or_else(|| "unknown".to_owned());
 
         let mut client = Self {
             ctrl: AsyncBufReader::new(tls_stream),
@@ -80,6 +175,7 @@ impl FtpsClient {
             peer_ip: addr.ip(),
             server_name,
             tls_version: proto,
+            tls_cipher: cipher,
         };
 
         client.cmd_expect(&format!("USER {user}"), 331).await?;
@@ -93,6 +189,11 @@ impl FtpsClient {
     #[must_use]
     pub fn tls_version(&self) -> &str {
         &self.tls_version
+    }
+
+    #[must_use]
+    pub fn tls_cipher(&self) -> &str {
+        &self.tls_cipher
     }
 
     /// Perform a single Explicit FTPS TLS 1.3 bad login attempt (for Defender live flood tests).
@@ -126,7 +227,7 @@ impl FtpsClient {
 
         let tcp = TcpStream::connect(data_addr).await?;
         tcp.set_nodelay(true)?;
-        expect_code(&mut self.ctrl, 150).await?;
+        expect_code_any(&mut self.ctrl, &[125, 150]).await?;
 
         let mut tls_data = self
             .connector
@@ -169,7 +270,7 @@ impl FtpsClient {
 
         let tcp = TcpStream::connect(data_addr).await?;
         tcp.set_nodelay(true)?;
-        expect_code(&mut self.ctrl, 150).await?;
+        expect_code_any(&mut self.ctrl, &[125, 150]).await?;
 
         let mut tls_data = self
             .connector
@@ -199,6 +300,10 @@ impl FtpsClient {
                 format!("FTPS short download {offset} != {expected_bytes}"),
             ));
         }
+        // Complete bidirectional TLS close_notify before reading 226 so servers such as
+        // ProFTPD mod_tls do not block waiting on the client's close_notify timeout.
+        let _ = tls_data.shutdown().await;
+        drop(tls_data);
         expect_code(&mut self.ctrl, 226).await?;
         Ok(offset)
     }
@@ -246,10 +351,17 @@ async fn send_cmd<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 async fn expect_code<S: AsyncBufReadExt + Unpin>(stream: &mut S, expected: u16) -> io::Result<()> {
+    expect_code_any(stream, &[expected]).await
+}
+
+async fn expect_code_any<S: AsyncBufReadExt + Unpin>(
+    stream: &mut S,
+    expected: &[u16],
+) -> io::Result<()> {
     let (code, line) = read_reply(stream).await?;
-    if code != expected {
+    if !expected.contains(&code) {
         return Err(io::Error::other(format!(
-            "unexpected FTP reply {code} (expected {expected}): {line}"
+            "unexpected FTP reply {code} (expected {expected:?}): {line}"
         )));
     }
     Ok(())

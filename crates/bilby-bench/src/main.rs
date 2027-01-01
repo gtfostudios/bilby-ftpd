@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod external;
 mod ftps_client;
 mod harness;
 mod metrics;
@@ -12,9 +13,12 @@ mod workloads;
 
 use std::env;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+use crate::external::{run_external_ftps, ExternalFtpsConfig, ExternalFtpsReport};
 
 use crate::metrics::{
     read_cpu_model, read_kernel_release, read_nofile_soft_limit, read_total_ram_gib,
@@ -39,6 +43,18 @@ struct CliArgs {
     data_dir: Option<PathBuf>,
     json: bool,
     skip_openssh: bool,
+    external_ftps: Option<SocketAddr>,
+    ca_cert: Option<PathBuf>,
+    user: Option<String>,
+    pass: Option<String>,
+    pid: Option<u32>,
+    insecure: bool,
+    label: Option<String>,
+    size_mib: u64,
+    remote_name: String,
+    conn_tiers: Vec<usize>,
+    skip_transfer: bool,
+    skip_conns: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +84,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: bilby-bench [--bin <path>] [--workload all|metadata|streaming|concurrency|defender] [--data-dir <path>] [--json] [--skip-openssh]"
+            "Usage: bilby-bench [--bin <path>] [--workload all|metadata|streaming|concurrency|defender] [--data-dir <path>] [--json] [--skip-openssh]\n       bilby-bench --external-ftps <host:port> [--ca-cert <path> | --insecure] --user <u> --pass <p> [--pid <pid>] [--label <name>] [--size-mib <n>] [--remote-name <path>] [--conns <n1,n2>] [--skip-transfer] [--skip-conns] [--json]"
         );
         std::process::exit(0);
     }
@@ -78,6 +94,18 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut data_dir = None;
     let mut json = false;
     let mut skip_openssh = false;
+    let mut external_ftps = None;
+    let mut ca_cert = None;
+    let mut user = None;
+    let mut pass = None;
+    let mut pid = None;
+    let mut insecure = false;
+    let mut label = None;
+    let mut size_mib = 1024u64;
+    let mut remote_name = "/bench_ftps.bin".to_owned();
+    let mut conn_tiers = vec![100usize, 500usize];
+    let mut skip_transfer = false;
+    let mut skip_conns = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -106,6 +134,70 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--json" => json = true,
             "--skip-openssh" => skip_openssh = true,
+            "--external-ftps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--external-ftps requires host:port")?;
+                external_ftps = Some(
+                    v.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --external-ftps address '{v}': {e}"))?,
+                );
+            }
+            "--ca-cert" => {
+                i += 1;
+                ca_cert = Some(PathBuf::from(
+                    args.get(i).ok_or("--ca-cert requires a path")?,
+                ));
+            }
+            "--user" => {
+                i += 1;
+                user = Some(args.get(i).ok_or("--user requires a value")?.clone());
+            }
+            "--pass" => {
+                i += 1;
+                pass = Some(args.get(i).ok_or("--pass requires a value")?.clone());
+            }
+            "--pid" => {
+                i += 1;
+                let v = args.get(i).ok_or("--pid requires a PID")?;
+                pid = Some(
+                    v.parse::<u32>()
+                        .map_err(|e| format!("invalid --pid '{v}': {e}"))?,
+                );
+            }
+            "--insecure" => insecure = true,
+            "--label" => {
+                i += 1;
+                label = Some(args.get(i).ok_or("--label requires a value")?.clone());
+            }
+            "--size-mib" => {
+                i += 1;
+                let v = args.get(i).ok_or("--size-mib requires a number")?;
+                size_mib = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --size-mib '{v}': {e}"))?;
+            }
+            "--remote-name" => {
+                i += 1;
+                remote_name = args
+                    .get(i)
+                    .ok_or("--remote-name requires a path")?
+                    .clone();
+            }
+            "--conns" => {
+                i += 1;
+                let v = args.get(i).ok_or("--conns requires comma-separated counts")?;
+                conn_tiers = v
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| {
+                        s.trim()
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --conns entry '{s}': {e}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "--skip-transfer" => skip_transfer = true,
+            "--skip-conns" => skip_conns = true,
             other => return Err(format!("unknown flag '{other}'")),
         }
         i += 1;
@@ -117,6 +209,18 @@ fn parse_args() -> Result<CliArgs, String> {
         data_dir,
         json,
         skip_openssh,
+        external_ftps,
+        ca_cert,
+        user,
+        pass,
+        pid,
+        insecure,
+        label,
+        size_mib,
+        remote_name,
+        conn_tiers,
+        skip_transfer,
+        skip_conns,
     })
 }
 
@@ -137,6 +241,48 @@ fn collect_host_meta() -> HostMeta {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
+    let host = collect_host_meta();
+    if let Some(addr) = args.external_ftps {
+        let user = args
+            .user
+            .ok_or("--user is required with --external-ftps")?;
+        let pass = args
+            .pass
+            .ok_or("--pass is required with --external-ftps")?;
+        let ext_cfg = ExternalFtpsConfig {
+            label: args.label,
+            addr,
+            ca_cert: args.ca_cert,
+            insecure: args.insecure,
+            user,
+            pass,
+            pid: args.pid,
+            transfer_bytes: args.size_mib.saturating_mul(1024 * 1024),
+            remote_name: args.remote_name,
+            conn_tiers: args.conn_tiers,
+            skip_transfer: args.skip_transfer,
+            skip_conns: args.skip_conns,
+        };
+        let ext = run_external_ftps(&ext_cfg).await?;
+        if args.json {
+            #[derive(Serialize)]
+            struct ExternalEnvelope {
+                host: HostMeta,
+                external_ftps: ExternalFtpsReport,
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ExternalEnvelope {
+                    host,
+                    external_ftps: ext,
+                })?
+            );
+        } else {
+            print_external_summary(&host, &ext);
+        }
+        return Ok(());
+    }
+
     if !args.bin_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -144,8 +290,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-
-    let host = collect_host_meta();
     if matches!(args.workload, Workload::All | Workload::Concurrency) {
         if let Some(lim) = host.nofile_soft_limit {
             if lim < 2048 {
@@ -211,6 +355,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn print_external_summary(host: &HostMeta, r: &ExternalFtpsReport) {
+    println!("=== bilby-bench external-ftps report: {} ===", r.label);
+    println!(
+        "Host: {} {} | kernel={} | cpu={} ({} threads) | RAM={:.1} GiB | nofile={:?}",
+        host.os, host.arch, host.kernel, host.cpu_model, host.logical_cpus, host.ram_gib, host.nofile_soft_limit
+    );
+    println!("Target: {} | pid={:?} | TLS={} ({})", r.addr, r.pid, r.tls_version, r.tls_cipher);
+    if let Some(ib) = &r.idle_baseline {
+        let smaps_complete = ib.process_count > 0 && ib.smaps_readable_count == ib.process_count;
+        let pss_str = if smaps_complete {
+            format!("{:.2} MiB", ib.pss_kib as f64 / 1024.0)
+        } else {
+            "n/a".to_owned()
+        };
+        let priv_str = if smaps_complete {
+            format!("{:.2} MiB", ib.private_total_kib() as f64 / 1024.0)
+        } else {
+            "n/a".to_owned()
+        };
+        println!(
+            "Idle Baseline: procs={} threads={} VmRSS={:.2} MiB | Pss={pss_str} | Private={priv_str} | VmHWM={:.2} MiB | VmSize={:.1} MiB",
+            ib.process_count,
+            ib.threads,
+            ib.vm_rss_kib as f64 / 1024.0,
+            ib.vm_hwm_kib as f64 / 1024.0,
+            ib.vm_size_kib as f64 / 1024.0
+        );
+    }
+    if let Some(u) = &r.upload {
+        println!(
+            "Upload:   {} B | {:.1} MiB/s ({:.1} ms) | CPU={} ms (u={} s={}) | {:.1}%/GiB/s",
+            u.bytes, u.mib_per_sec, u.wall_ms, u.server_cpu_ms, u.server_cpu_user_ms, u.server_cpu_sys_ms, u.cpu_pct_per_gib_s
+        );
+    }
+    if let Some(d) = &r.download {
+        println!(
+            "Download: {} B | {:.1} MiB/s ({:.1} ms) | CPU={} ms (u={} s={}) | {:.1}%/GiB/s | verified={}",
+            d.bytes, d.mib_per_sec, d.wall_ms, d.server_cpu_ms, d.server_cpu_user_ms, d.server_cpu_sys_ms, d.cpu_pct_per_gib_s, d.verified
+        );
+    }
+    for c in &r.concurrency {
+        println!(
+            "Conns {}/{} (failed={}, {:.1} ms): delta Pss={:?} KiB/conn | delta RSS={:?} KiB/conn | procs_delta={:?} threads_delta={:?}",
+            c.established, c.requested, c.failed, c.elapsed_ms, c.pss_delta_kib_per_conn, c.rss_delta_kib_per_conn, c.process_delta, c.thread_delta
+        );
+        if let Some(err) = &c.first_error {
+            println!("  first_error: {err}");
+        }
+    }
 }
 
 fn print_summary(r: &BenchReport) {

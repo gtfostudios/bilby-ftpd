@@ -102,6 +102,176 @@ pub fn sample_self() -> Option<ProcSnapshot> {
     sample_proc(std::process::id())
 }
 
+/// Aggregated Linux process-tree metrics (parent + all descendant workers).
+/// Captures both live child CPU (`utime` + `stime`) and already-reaped child CPU
+/// (`cutime` + `cstime` on the root process) so fork-per-connection servers are measured accurately.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProcTreeSnapshot {
+    pub root_pid: u32,
+    pub process_count: usize,
+    pub smaps_readable_count: usize,
+    pub vm_rss_kib: u64,
+    pub vm_hwm_kib: u64,
+    pub vm_size_kib: u64,
+    pub pss_kib: u64,
+    pub private_clean_kib: u64,
+    pub private_dirty_kib: u64,
+    pub swap_pss_kib: u64,
+    pub threads: u32,
+    pub cpu_user_ms: u64,
+    pub cpu_sys_ms: u64,
+}
+
+impl ProcTreeSnapshot {
+    /// Private memory approximation (`Private_Clean + Private_Dirty + SwapPss`) in KiB.
+    #[must_use]
+    pub const fn private_total_kib(&self) -> u64 {
+        self.private_clean_kib
+            .saturating_add(self.private_dirty_kib)
+            .saturating_add(self.swap_pss_kib)
+    }
+}
+
+/// Sample `/proc/<pid>` metrics aggregated across `root_pid` and all live descendants.
+pub fn sample_proc_tree(root_pid: u32) -> Option<ProcTreeSnapshot> {
+    let pids = collect_descendants(root_pid);
+    if pids.is_empty() {
+        return None;
+    }
+
+    let mut tree = ProcTreeSnapshot {
+        root_pid,
+        ..Default::default()
+    };
+
+    for pid in pids {
+        let Some(snap) = sample_proc(pid) else {
+            continue;
+        };
+        tree.process_count += 1;
+        if snap.pss_kib > 0 || snap.rss_rollup_kib > 0 {
+            tree.smaps_readable_count += 1;
+        }
+        tree.vm_rss_kib = tree.vm_rss_kib.saturating_add(snap.vm_rss_kib);
+        tree.vm_hwm_kib = tree.vm_hwm_kib.saturating_add(snap.vm_hwm_kib);
+        tree.vm_size_kib = tree.vm_size_kib.saturating_add(snap.vm_size_kib);
+        tree.pss_kib = tree.pss_kib.saturating_add(snap.pss_kib);
+        tree.private_clean_kib = tree.private_clean_kib.saturating_add(snap.private_clean_kib);
+        tree.private_dirty_kib = tree.private_dirty_kib.saturating_add(snap.private_dirty_kib);
+        tree.swap_pss_kib = tree.swap_pss_kib.saturating_add(snap.swap_pss_kib);
+        tree.threads = tree.threads.saturating_add(snap.threads);
+        tree.cpu_user_ms = tree.cpu_user_ms.saturating_add(snap.cpu_user_ms);
+        tree.cpu_sys_ms = tree.cpu_sys_ms.saturating_add(snap.cpu_sys_ms);
+    }
+
+    if tree.process_count == 0 {
+        return None;
+    }
+
+    // Add already-exited child CPU accumulated by Linux on the root process.
+    let (cutime_ms, cstime_ms) = read_children_cpu_ms(root_pid);
+    tree.cpu_user_ms = tree.cpu_user_ms.saturating_add(cutime_ms);
+    tree.cpu_sys_ms = tree.cpu_sys_ms.saturating_add(cstime_ms);
+
+    Some(tree)
+}
+
+fn read_children_cpu_ms(pid: u32) -> (u64, u64) {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return (0, 0);
+    };
+    let Some(rparen) = stat.rfind(')') else {
+        return (0, 0);
+    };
+    let rest: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+    // After ')': index 0 is state (field 3), so cutime (16) -> 13, cstime (17) -> 14.
+    if rest.len() > 14 {
+        let cutime_ticks: u64 = rest[13].parse().unwrap_or(0);
+        let cstime_ticks: u64 = rest[14].parse().unwrap_or(0);
+        (
+            cutime_ticks.saturating_mul(10),
+            cstime_ticks.saturating_mul(10),
+        )
+    } else {
+        (0, 0)
+    }
+}
+
+fn collect_descendants(root_pid: u32) -> Vec<u32> {
+    if !Path::new(&format!("/proc/{root_pid}")).exists() {
+        return Vec::new();
+    }
+    // Prefer `/proc/<pid>/task/*/children`, falling back to full PPid map if unavailable.
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    let mut fallback_ppid_map: Option<std::collections::HashMap<u32, Vec<u32>>> = None;
+
+    while let Some(pid) = queue.pop_front() {
+        let children = match read_direct_children(pid) {
+            Some(c) => c,
+            None => {
+                let map = fallback_ppid_map.get_or_insert_with(build_ppid_children_map);
+                map.get(&pid).cloned().unwrap_or_default()
+            }
+        };
+        for child in children {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    visited.into_iter().collect()
+}
+
+fn read_direct_children(pid: u32) -> Option<Vec<u32>> {
+    let entries = fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    let mut found = false;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path().join("children");
+        if let Ok(text) = fs::read_to_string(path) {
+            found = true;
+            for tok in text.split_whitespace() {
+                if let Ok(c) = tok.parse::<u32>() {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    found.then_some(out)
+}
+
+fn build_ppid_children_map() -> std::collections::HashMap<u32, Vec<u32>> {
+    let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let rest: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+        // After ')': index 0 is state (field 3), so ppid (field 4) -> 1.
+        if rest.len() > 1 {
+            if let Ok(ppid) = rest[1].parse::<u32>() {
+                map.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    map
+}
+
 /// Read the soft `Max open files` limit from `/proc/self/limits`.
 pub fn read_nofile_soft_limit() -> Option<u64> {
     let text = fs::read_to_string("/proc/self/limits").ok()?;
@@ -218,5 +388,18 @@ impl LatencyUs {
             max_us: s.max,
             mean_us: s.mean,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_proc_tree_self_is_nonzero() {
+        let snap = sample_proc_tree(std::process::id()).expect("self proc tree");
+        assert!(snap.process_count >= 1);
+        assert!(snap.vm_rss_kib > 0);
+        assert!(snap.threads >= 1);
     }
 }
