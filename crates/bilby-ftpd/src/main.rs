@@ -157,6 +157,12 @@ pub(crate) async fn run_server(
     config_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Emit plain ASCII tracing lines to stderr (no ANSI escapes or quoted fields before
+    // `SINBIN_EVENT v=1 `) so journald / sinbin log ingestion matches cleanly.
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(io::stderr)
+        .try_init();
 
     let cfg = ServerConfig::load_from_file(&config_path)?;
     let users = Arc::new(UserDirectory::with_persistence(
@@ -172,6 +178,9 @@ pub(crate) async fn run_server(
         base_ban_duration: Duration::from_secs(cfg.defender.ban_duration_secs),
         max_tracked_ips: cfg.defender.max_tracked_ips,
         exempt,
+        event_rate_limit: Duration::from_secs(cfg.defender.event_rate_limit_secs),
+        sinbin_socket: cfg.defender.sinbin_socket.clone(),
+        ..Default::default()
     }));
     let active_connections = Arc::new(AtomicUsize::new(0));
 

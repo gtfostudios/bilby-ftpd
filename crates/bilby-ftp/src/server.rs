@@ -20,7 +20,9 @@ use bilby_core::config::ServerConfig;
 use bilby_core::store::UserDirectory;
 use bilby_defender::{BandwidthLimiter, Defender};
 use bilby_net::cidr::{normalize_ip, CidrSet};
-use bilby_net::proxy::{parse_proxy_header, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN};
+use bilby_net::proxy::{
+    parse_proxy_header, ProxyCommand, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN,
+};
 use bilby_net::ratelimit::RateLimitDecision;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ServerSessionMemoryCache;
@@ -95,7 +97,7 @@ async fn read_proxy_header_from_stream(
     mut stream: TcpStream,
     raw_peer_ip: IpAddr,
     timeout: Duration,
-) -> io::Result<(PrefixedStream<TcpStream>, IpAddr)> {
+) -> io::Result<(PrefixedStream<TcpStream>, IpAddr, bool)> {
     let mut buf = Vec::with_capacity(128);
     let mut chunk = [0u8; 512];
 
@@ -105,7 +107,10 @@ async fn read_proxy_header_from_stream(
                 match parse_proxy_header(&buf) {
                     Ok(ProxyParseResult::Complete { header, consumed }) => {
                         let leftover = buf.split_off(consumed);
-                        return Ok((header.effective_client_ip(raw_peer_ip), leftover));
+                        let effective_ip = header.effective_client_ip(raw_peer_ip);
+                        let proxied =
+                            header.command == ProxyCommand::Proxy && header.src_addr.is_some();
+                        return Ok((effective_ip, proxied, leftover));
                     }
                     Ok(ProxyParseResult::Incomplete { .. }) => {}
                     Err(e) => {
@@ -136,7 +141,7 @@ async fn read_proxy_header_from_stream(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PROXY header read timed out"))??;
 
-    Ok((PrefixedStream::new(stream, parsed.1), parsed.0))
+    Ok((PrefixedStream::new(stream, parsed.2), parsed.0, parsed.1))
 }
 
 use crate::protocol::{
@@ -269,20 +274,20 @@ impl BilbyFtpsServer {
 
         // Only parse PROXY headers from explicitly configured trusted proxies.
         if self.trusted_proxies.contains(raw_peer_ip) {
-            let (prefixed, peer_ip) =
+            let (prefixed, peer_ip, proxied) =
                 read_proxy_header_from_stream(stream, raw_peer_ip, PROXY_HEADER_TIMEOUT).await?;
             if self.defender.is_banned(peer_ip) {
                 return Ok(());
             }
             return self
-                .serve_control_stream(prefixed, peer_ip, local_ip)
+                .serve_control_stream(prefixed, peer_ip, proxied, local_ip)
                 .await;
         }
 
         if self.defender.is_banned(raw_peer_ip) {
             return Ok(());
         }
-        self.serve_control_stream(stream, raw_peer_ip, local_ip)
+        self.serve_control_stream(stream, raw_peer_ip, false, local_ip)
             .await
     }
 
@@ -290,6 +295,7 @@ impl BilbyFtpsServer {
         self,
         stream: S,
         peer_ip: IpAddr,
+        proxied: bool,
         local_ip: IpAddr,
     ) -> io::Result<()>
     where
@@ -302,11 +308,13 @@ impl BilbyFtpsServer {
             let mut tls_stream = acceptor.accept(stream).await?;
             write_reply(&mut tls_stream, &FtpReply::single(220, "bilby-ftpd ready.")).await?;
             let session =
-                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, true);
+                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, true)
+                    .with_proxied(proxied);
             run_control_loop(tls_stream, session, self.tls, self.trusted_proxies, local_ip).await
         } else {
             let session =
-                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, false);
+                FtpControlSession::new(self.config, self.users, self.defender, peer_ip, false)
+                    .with_proxied(proxied);
             run_plain_or_upgrade_loop(stream, session, self.tls, self.trusted_proxies, local_ip)
                 .await
         }
@@ -544,7 +552,7 @@ async fn execute_data_transfer<W: AsyncWrite + Unpin>(
 
     let (mut data_stream, effective_data_ip) = if trusted_proxies.contains(data_peer.ip()) {
         match read_proxy_header_from_stream(data_tcp, data_peer.ip(), PROXY_HEADER_TIMEOUT).await {
-            Ok(pair) => pair,
+            Ok((stream, ip, _proxied)) => (stream, ip),
             Err(_) => {
                 return write_reply(
                     ctrl,

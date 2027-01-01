@@ -238,3 +238,101 @@ async fn sftp_trusted_proxy_malformed_header_closes_connection_cleanly() {
 
     task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_proxy_auth_fail_pushes_proxied_strike_and_skips_banned_reconnects() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("sinbin.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    unix_listener.set_nonblocking(false).unwrap();
+
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let unix_thread = std::thread::spawn(move || {
+        while let Ok((stream, _)) = unix_listener.accept() {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if reader.read_exact(&mut body).is_ok() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    let _ = tx.send(val);
+                }
+            }
+            let mut writer = reader.into_inner();
+            let _ = writer.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            );
+            let _ = writer.flush();
+        }
+    });
+
+    let user = make_user(dir.path().to_path_buf(), vec![]);
+    let mut cfg = ServerConfig {
+        trusted_proxy_cidrs: vec!["127.0.0.1/32".to_owned()],
+        ..Default::default()
+    };
+    cfg.sftp.max_auth_tries = 3;
+    cfg.users.push(user);
+    let cfg = Arc::new(cfg);
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+    let defender = Arc::new(Defender::new(DefenderPolicy {
+        ban_threshold: 1,
+        event_rate_limit: Duration::ZERO,
+        exempt: CidrSet::from_entries(&["127.0.0.1/32".to_owned()]).unwrap(),
+        sinbin_socket: Some(sock_path.clone()),
+        ..Default::default()
+    }));
+    let state = SftpServerState::new(cfg, users, Arc::clone(&defender));
+    let server = BilbySftpServer::new(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(listener).await;
+    });
+
+    let v1_bad = b"PROXY TCP4 198.51.100.88 127.0.0.1 40100 2222\r\n";
+    let _ = ssh_password_auth_with_prefix(addr, v1_bad, "spray_user", "wrong").await;
+    assert!(defender.is_banned("198.51.100.88".parse().unwrap()));
+
+    let strike = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("expected proxied SFTP strike over Unix socket");
+    assert_eq!(strike["jail"], "bilby-ftp");
+    assert_eq!(strike["ip"], "198.51.100.88");
+    assert_eq!(strike["weight"], 1);
+    assert_eq!(strike["reason"], "auth_fail");
+    assert_eq!(strike["proxied"], true);
+    assert_eq!(
+        strike["user"].as_str(),
+        Some(bilby_defender::hash_username("spray_user").as_str())
+    );
+
+    // Subsequent reconnect while banned must be dropped with ZERO extra strikes.
+    let _ = ssh_password_auth_with_prefix(addr, v1_bad, "spray_user", "wrong").await;
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "already-banned reconnect must not emit or push additional strikes"
+    );
+
+    task.abort();
+    drop(unix_thread);
+}

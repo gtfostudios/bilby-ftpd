@@ -13,3 +13,6 @@ bilby-sec = { workspace = true, features = ["auth", "ct", "hash", "token"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

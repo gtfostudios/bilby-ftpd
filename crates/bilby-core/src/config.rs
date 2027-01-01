@@ -129,6 +129,12 @@ pub struct DefenderConfig {
     pub ban_duration_secs: u64,
     pub max_tracked_ips: usize,
     pub exempt_cidrs: Vec<String>,
+    /// Optional path to `sinbin`'s privileged Unix control socket (e.g. `/run/sinbin/control.sock`).
+    /// Disabled by default (`None`); when set, Defender pushes strikes asynchronously via a
+    /// bounded non-blocking queue without stalling hot FTP/SFTP paths.
+    pub sinbin_socket: Option<PathBuf>,
+    /// Minimum cooldown in seconds between duplicate `SINBIN_EVENT` emissions per `(ip, reason)`.
+    pub event_rate_limit_secs: u64,
 }
 
 impl Default for DefenderConfig {
@@ -140,6 +146,8 @@ impl Default for DefenderConfig {
             ban_duration_secs: 1800,
             max_tracked_ips: 16_384,
             exempt_cidrs: vec!["127.0.0.1/8".to_owned(), "::1/128".to_owned()],
+            sinbin_socket: None,
+            event_rate_limit_secs: 1,
         }
     }
 }
@@ -267,5 +275,21 @@ bind_addr = "127.0.0.1:2222"
         assert!(cfg.ftps.require_tls_session_resumption);
         assert!(!cfg.ftps.allow_active_mode);
         assert!(cfg.defender.enabled);
+        assert!(cfg.defender.sinbin_socket.is_none());
+        assert_eq!(cfg.defender.event_rate_limit_secs, 1);
+
+        let with_sock = ServerConfig::from_toml_str(
+            r#"
+[defender]
+sinbin_socket = "/run/sinbin/control.sock"
+event_rate_limit_secs = 5
+"#,
+        )
+        .expect("parse defender sinbin_socket");
+        assert_eq!(
+            with_sock.defender.sinbin_socket,
+            Some(PathBuf::from("/run/sinbin/control.sock"))
+        );
+        assert_eq!(with_sock.defender.event_rate_limit_secs, 5);
     }
 }

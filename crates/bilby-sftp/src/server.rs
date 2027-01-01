@@ -17,9 +17,11 @@ use bilby_core::acl::Permissions;
 use bilby_core::auth::{verify_password, verify_public_key};
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
-use bilby_defender::{BandwidthLimiter, Defender};
+use bilby_defender::{BandwidthLimiter, Defender, ViolationContext, REASON_AUTH_FAIL};
 use bilby_net::cidr::CidrSet;
-use bilby_net::proxy::{parse_proxy_header, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN};
+use bilby_net::proxy::{
+    parse_proxy_header, ProxyCommand, ProxyParseResult, MAX_PROXY_V2_HEADER_LEN,
+};
 use bilby_net::ratelimit::RateLimitDecision;
 use bilby_vfs::{QuotaTracker, VirtualFs, VirtualMount};
 use russh::keys::{Algorithm, PrivateKey};
@@ -92,7 +94,7 @@ async fn read_proxy_header_from_stream(
     mut stream: TcpStream,
     raw_peer_ip: IpAddr,
     timeout: Duration,
-) -> io::Result<(PrefixedStream<TcpStream>, IpAddr)> {
+) -> io::Result<(PrefixedStream<TcpStream>, IpAddr, bool)> {
     let mut buf = Vec::with_capacity(128);
     let mut chunk = [0u8; 512];
 
@@ -102,7 +104,10 @@ async fn read_proxy_header_from_stream(
                 match parse_proxy_header(&buf) {
                     Ok(ProxyParseResult::Complete { header, consumed }) => {
                         let leftover = buf.split_off(consumed);
-                        return Ok((header.effective_client_ip(raw_peer_ip), leftover));
+                        let effective_ip = header.effective_client_ip(raw_peer_ip);
+                        let proxied =
+                            header.command == ProxyCommand::Proxy && header.src_addr.is_some();
+                        return Ok((effective_ip, proxied, leftover));
                     }
                     Ok(ProxyParseResult::Incomplete { .. }) => {}
                     Err(e) => {
@@ -133,7 +138,7 @@ async fn read_proxy_header_from_stream(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PROXY header read timed out"))??;
 
-    Ok((PrefixedStream::new(stream, parsed.1), parsed.0))
+    Ok((PrefixedStream::new(stream, parsed.2), parsed.0, parsed.1))
 }
 
 use crate::session::SftpSession;
@@ -361,13 +366,13 @@ impl BilbySftpServer {
         let ssh_cfg = self.build_ssh_config()?;
         loop {
             let (tcp_stream, raw_peer) = listener.accept().await?;
-            let mut srv = self.clone();
+            let srv = self.clone();
             let cfg = Arc::clone(&ssh_cfg);
             let trusted = Arc::clone(&srv.state.trusted_proxies);
             tokio::spawn(async move {
                 // Only parse PROXY headers from explicitly configured trusted proxies.
                 if trusted.contains(raw_peer.ip()) {
-                    let Ok((stream, effective_ip)) = read_proxy_header_from_stream(
+                    let Ok((stream, effective_ip, proxied)) = read_proxy_header_from_stream(
                         tcp_stream,
                         raw_peer.ip(),
                         PROXY_HEADER_TIMEOUT,
@@ -379,32 +384,26 @@ impl BilbySftpServer {
                     if srv.state.defender.is_banned(effective_ip) {
                         return;
                     }
-                    let effective_peer = SocketAddr::new(effective_ip, raw_peer.port());
-                    let handler = russh::server::Server::new_client(&mut srv, Some(effective_peer));
+                    let handler = srv.new_handler(effective_ip, proxied);
                     let _ = russh::server::run_stream(cfg, stream, handler).await;
                 } else {
                     if srv.state.defender.is_banned(raw_peer.ip()) {
                         return;
                     }
-                    let handler = russh::server::Server::new_client(&mut srv, Some(raw_peer));
+                    let handler = srv.new_handler(raw_peer.ip(), false);
                     let _ = russh::server::run_stream(cfg, tcp_stream, handler).await;
                 }
             });
         }
     }
-}
 
-impl russh::server::Server for BilbySftpServer {
-    type Handler = SshConnectionHandler;
-
-    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+    fn new_handler(&self, peer_ip: IpAddr, proxied: bool) -> SshConnectionHandler {
         let conn_guard =
             ActiveConnectionGuard::acquire(Arc::clone(&self.state.active_connections));
         SshConnectionHandler {
             state: self.state.clone(),
-            peer_ip: peer_addr
-                .map(|a| a.ip())
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            peer_ip,
+            proxied,
             authed_user: None,
             auth_failures: 0,
             channels: HashMap::new(),
@@ -413,11 +412,23 @@ impl russh::server::Server for BilbySftpServer {
     }
 }
 
+impl russh::server::Server for BilbySftpServer {
+    type Handler = SshConnectionHandler;
+
+    fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+        let peer_ip = peer_addr
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        self.new_handler(peer_ip, false)
+    }
+}
+
 /// Per-connection SSH2 handler gating auth via `Defender` + `bilby-core::auth` and serving only
 /// the `"sftp"` subsystem (no shell/exec surface!).
 pub struct SshConnectionHandler {
     state: SftpServerState,
     peer_ip: IpAddr,
+    proxied: bool,
     authed_user: Option<UserConfig>,
     auth_failures: u32,
     channels: HashMap<ChannelId, Channel<Msg>>,
@@ -445,7 +456,15 @@ impl russh::server::Handler for SshConnectionHandler {
             }
         }
         self.auth_failures = self.auth_failures.saturating_add(1);
-        self.state.defender.record_violation(self.peer_ip, 1);
+        self.state.defender.record_violation_with_context(
+            self.peer_ip,
+            1,
+            ViolationContext {
+                user: Some(username),
+                reason: REASON_AUTH_FAIL,
+                proxied: self.proxied,
+            },
+        );
         Ok(Auth::reject())
     }
 
@@ -466,7 +485,15 @@ impl russh::server::Handler for SshConnectionHandler {
             }
         }
         self.auth_failures = self.auth_failures.saturating_add(1);
-        self.state.defender.record_violation(self.peer_ip, 1);
+        self.state.defender.record_violation_with_context(
+            self.peer_ip,
+            1,
+            ViolationContext {
+                user: Some(username),
+                reason: REASON_AUTH_FAIL,
+                proxied: self.proxied,
+            },
+        );
         Ok(Auth::reject())
     }
 

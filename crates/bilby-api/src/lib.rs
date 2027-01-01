@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
-use bilby_defender::Defender;
+use bilby_defender::{Defender, ViolationContext, REASON_JWT_FAIL};
 use bilby_sec::auth::{sign_jwt_hs256_at, verify_jwt_hs256};
 use bilby_sec::ct::ct_eq_str;
 use serde_json::json;
@@ -115,10 +115,41 @@ impl AdminApiState {
         ct_eq_str(u, &self.admin_basic_user) && ct_eq_str(p, &self.admin_basic_pass)
     }
 
+    pub(crate) fn record_api_auth_failure(
+        &self,
+        peer_ip: Option<IpAddr>,
+        attempted_user: Option<&str>,
+    ) {
+        if let Some(ip) = peer_ip {
+            self.defender.record_violation_with_context(
+                ip,
+                2,
+                ViolationContext {
+                    user: attempted_user,
+                    reason: REASON_JWT_FAIL,
+                    proxied: false,
+                },
+            );
+        }
+    }
+
     /// Pure request dispatcher (directly unit-testable without sockets).
     #[must_use]
     pub fn dispatch(
         &self,
+        method: &str,
+        path: &str,
+        auth_header: Option<&str>,
+        req_body: &str,
+    ) -> (u16, &'static str, String) {
+        self.dispatch_from(None, method, path, auth_header, req_body)
+    }
+
+    /// Pure request dispatcher with optional peer IP for `Defender` JWT/Basic auth enforcement.
+    #[must_use]
+    pub fn dispatch_from(
+        &self,
+        peer_ip: Option<IpAddr>,
         method: &str,
         path: &str,
         auth_header: Option<&str>,
@@ -145,6 +176,15 @@ impl AdminApiState {
             return (200, "text/plain; version=0.0.4", body);
         }
 
+        // Reject already-banned IPs before auth checks so reconnects never emit duplicate events.
+        if peer_ip.is_some_and(|ip| self.defender.is_banned(ip)) {
+            return (
+                403,
+                "application/json",
+                json!({"error": "forbidden"}).to_string(),
+            );
+        }
+
         // Isolated legacy /api/v2 compatibility layer (gated by config.api.legacy_v2_compat).
         if path.starts_with("/api/v2/") {
             if !self.config.api.legacy_v2_compat {
@@ -154,11 +194,13 @@ impl AdminApiState {
                     json!({"error": "not found"}).to_string(),
                 );
             }
-            return compat::dispatch_legacy_v2(self, method, path, auth_header, req_body);
+            return compat::dispatch_legacy_v2(self, peer_ip, method, path, auth_header, req_body);
         }
 
         if method == "GET" && path == "/api/v1/token" {
             if !self.verify_basic(auth_header) {
+                let attempted = extract_basic_username(auth_header);
+                self.record_api_auth_failure(peer_ip, attempted.as_deref());
                 return (
                     401,
                     "application/json",
@@ -180,6 +222,7 @@ impl AdminApiState {
         }
 
         if !self.verify_bearer(auth_header) {
+            self.record_api_auth_failure(peer_ip, None);
             return (
                 401,
                 "application/json",
@@ -355,15 +398,19 @@ pub(crate) fn user_to_public_json(u: &UserConfig) -> serde_json::Value {
 /// Returns an `io::Error` if accepting connections fails fatally.
 pub async fn run_admin_api(listener: TcpListener, state: AdminApiState) -> io::Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let st = state.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, st).await;
+            let _ = handle_http_conn(stream, peer.ip(), st).await;
         });
     }
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: AdminApiState) -> io::Result<()> {
+async fn handle_http_conn(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    state: AdminApiState,
+) -> io::Result<()> {
     let mut buf = [0u8; INIT_HTTP_BUF_BYTES];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
@@ -407,11 +454,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: AdminApiState) -> io::Re
     }
 
     let (status, content_type, resp_body) =
-        state.dispatch(method, path, auth_header.as_deref(), body);
+        state.dispatch_from(Some(peer_ip), method, path, auth_header.as_deref(), body);
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",
     };
@@ -421,6 +469,18 @@ async fn handle_http_conn(mut stream: TcpStream, state: AdminApiState) -> io::Re
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
+}
+
+pub(crate) fn extract_basic_username(auth_header: Option<&str>) -> Option<String> {
+    let raw = auth_header?;
+    let b64 = raw.strip_prefix("Basic ")?;
+    let decoded = decode_base64_ascii(b64.trim())?;
+    let (user, _) = decoded.split_once(':')?;
+    if user.is_empty() {
+        None
+    } else {
+        Some(user.to_owned())
+    }
 }
 
 fn decode_base64_ascii(input: &str) -> Option<String> {
@@ -665,5 +725,106 @@ mod tests {
         let c = api.active_connections();
         c.store(7, Ordering::Relaxed);
         assert_eq!(api.active_connections.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn api_auth_failures_emit_jwt_fail_weight_2_and_ban_blocks_without_reemitting() {
+        use std::cell::RefCell;
+        use std::io::Write;
+        use std::sync::OnceLock;
+        use std::time::Duration;
+
+        thread_local! {
+            static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        }
+        #[derive(Clone, Copy)]
+        struct TlWriter;
+        impl Write for TlWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                CAPTURE.with(|s| {
+                    if let Some(ref mut v) = *s.borrow_mut() {
+                        v.extend_from_slice(buf);
+                    }
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TlWriter {
+            type Writer = TlWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                TlWriter
+            }
+        }
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| {
+            let _ = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(TlWriter)
+                .try_init();
+        });
+
+        let def = Arc::new(Defender::new(DefenderPolicy {
+            ban_threshold: 4,
+            event_rate_limit: Duration::ZERO,
+            ..Default::default()
+        }));
+        let api = AdminApiState::new(
+            Arc::new(ServerConfig::default()),
+            Arc::new(UserDirectory::default()),
+            Arc::clone(&def),
+            "admin",
+            "secret",
+            "signing-key",
+        );
+        let attacker = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 66));
+
+        CAPTURE.with(|s| *s.borrow_mut() = Some(Vec::new()));
+        {
+            // 1. Failed Basic auth on /api/v1/token ("mallory:bad" -> bWFsbG9yeTpiYWQ=) -> weight=2
+            assert_eq!(
+                api.dispatch_from(
+                    Some(attacker),
+                    "GET",
+                    "/api/v1/token",
+                    Some("Basic bWFsbG9yeTpiYWQ="),
+                    "",
+                )
+                .0,
+                401
+            );
+            assert!(!def.is_banned(attacker));
+
+            // 2. Failed Bearer JWT on /api/v1/status -> weight=2 (total=4 -> banned!)
+            assert_eq!(
+                api.dispatch_from(
+                    Some(attacker),
+                    "GET",
+                    "/api/v1/status",
+                    Some("Bearer invalid.jwt.token"),
+                    "",
+                )
+                .0,
+                401
+            );
+            assert!(def.is_banned(attacker));
+
+            // 3. Subsequent request while banned returns 403 and emits NOTHING.
+            assert_eq!(
+                api.dispatch_from(Some(attacker), "GET", "/api/v1/status", None, "").0,
+                403
+            );
+        }
+
+        let bytes = CAPTURE.with(|s| s.borrow_mut().take()).unwrap_or_default();
+        let raw = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 emissions, got: {lines:?}");
+        assert!(!raw.contains("mallory"), "raw username must never leak");
+        assert!(lines[0].contains("SINBIN_EVENT v=1 jail=bilby-ftp ip=203.0.113.66 weight=2 user_hash="));
+        assert!(lines[0].contains("reason=jwt_fail proxied=false"));
+        assert!(lines[1].contains("SINBIN_EVENT v=1 jail=bilby-ftp ip=203.0.113.66 weight=2 reason=jwt_fail proxied=false"));
     }
 }

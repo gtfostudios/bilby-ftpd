@@ -465,6 +465,7 @@ fn run_defender_engine_stress() -> DefenderEngineReport {
         base_ban_duration: Duration::from_secs(1800),
         max_tracked_ips,
         exempt: CidrSet::new(),
+        ..Default::default()
     }));
     let valid_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
     let rss_before_kib = sample_self().map(|s| s.vm_rss_kib).unwrap_or(0);

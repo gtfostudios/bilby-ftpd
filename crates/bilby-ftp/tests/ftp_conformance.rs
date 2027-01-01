@@ -798,3 +798,100 @@ async fn ftps_proxy_protocol_v1_v2_enforces_client_ip_and_blocks_untrusted_spoof
     );
     task_u.abort();
 }
+
+#[test]
+fn ftps_session_emits_weighted_sinbin_events_for_auth_plaintext_ccc_and_bounce() {
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    thread_local! {
+        static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+    #[derive(Clone, Copy)]
+    struct TlWriter;
+    impl Write for TlWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            CAPTURE.with(|s| {
+                if let Some(ref mut v) = *s.borrow_mut() {
+                    v.extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TlWriter {
+        type Writer = TlWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            TlWriter
+        }
+    }
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(TlWriter)
+            .try_init();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cfg = test_config(home.path(), shared.path(), true);
+    let def = Arc::new(Defender::new(DefenderPolicy {
+        ban_threshold: 8,
+        event_rate_limit: Duration::ZERO,
+        ..Default::default()
+    }));
+    let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22));
+    let users = Arc::new(UserDirectory::from_users(cfg.users.clone()));
+
+    CAPTURE.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    {
+        let mut sess =
+            FtpControlSession::new(cfg, users, Arc::clone(&def), peer, false).with_proxied(true);
+
+        // 1. Plaintext USER rejected -> weight=2, reason=plaintext_auth, proxied=true
+        let _ = sess.handle_command(FtpCommand::User("secret_user".to_owned()));
+
+        // Upgrade to TLS and test CCC -> weight=2, reason=plaintext_auth
+        sess.mark_tls_active();
+        let _ = sess.handle_command(FtpCommand::Ccc);
+
+        // 2. Bad password -> weight=1, reason=auth_fail
+        let _ = sess.handle_command(FtpCommand::User("alice".to_owned()));
+        let _ = sess.handle_command(FtpCommand::Pass("wrong".to_owned()));
+
+        // 3. Valid login, then FTP-bounce PORT -> weight=3, reason=ftp_bounce (crosses threshold 8 -> bans!)
+        let _ = sess.handle_command(FtpCommand::User("alice".to_owned()));
+        assert!(matches!(
+            sess.handle_command(FtpCommand::Pass("pass123".to_owned())),
+            SessionAction::Reply(r) if r.code == 230
+        ));
+        let _ = sess.handle_command(parse_command_line("PORT 9,9,9,9,20,21").unwrap());
+        assert!(def.is_banned(peer));
+
+        // 4. Subsequent command while banned returns 421 and emits NOTHING.
+        assert!(matches!(
+            sess.handle_command(FtpCommand::Noop),
+            SessionAction::Close(r) if r.code == 421
+        ));
+    }
+
+    let bytes = CAPTURE.with(|s| s.borrow_mut().take()).unwrap_or_default();
+    let raw = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 4, "expected 4 SINBIN_EVENT lines, got: {lines:?}");
+    assert!(!raw.contains("secret_user"), "raw username must never leak");
+    assert!(!raw.contains("alice"), "raw username must never leak");
+
+    assert!(lines[0].contains("SINBIN_EVENT v=1 jail=bilby-ftp ip=198.51.100.22 weight=2 user_hash="));
+    assert!(lines[0].contains("reason=plaintext_auth proxied=true"));
+    assert!(lines[1].contains("weight=2 reason=plaintext_auth proxied=true"));
+    assert!(lines[2].contains("weight=1 user_hash="));
+    assert!(lines[2].contains("reason=auth_fail proxied=true"));
+    assert!(lines[3].contains("weight=3 user_hash="));
+    assert!(lines[3].contains("reason=ftp_bounce proxied=true"));
+}

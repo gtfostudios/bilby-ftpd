@@ -15,7 +15,7 @@ use bilby_sec::hash::sha256_hex;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{split_bind_addr, user_to_public_json, AdminApiState};
+use crate::{extract_basic_username, split_bind_addr, user_to_public_json, AdminApiState};
 
 #[derive(Debug, Deserialize)]
 struct LegacyFolderPayload {
@@ -64,6 +64,7 @@ const fn default_status_enabled() -> i32 {
 #[must_use]
 pub(crate) fn dispatch_legacy_v2(
     state: &AdminApiState,
+    peer_ip: Option<IpAddr>,
     method: &str,
     path: &str,
     auth_header: Option<&str>,
@@ -71,6 +72,8 @@ pub(crate) fn dispatch_legacy_v2(
 ) -> (u16, &'static str, String) {
     if method == "GET" && path == "/api/v2/token" {
         if !state.verify_basic(auth_header) {
+            let attempted = extract_basic_username(auth_header);
+            state.record_api_auth_failure(peer_ip, attempted.as_deref());
             return (
                 401,
                 "application/json",
@@ -92,6 +95,7 @@ pub(crate) fn dispatch_legacy_v2(
     }
 
     if !state.verify_bearer(auth_header) {
+        state.record_api_auth_failure(peer_ip, None);
         return (
             401,
             "application/json",

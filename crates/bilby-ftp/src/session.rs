@@ -11,7 +11,10 @@ use bilby_core::acl::Permissions;
 use bilby_core::auth::verify_password;
 use bilby_core::config::{ServerConfig, UserConfig};
 use bilby_core::store::UserDirectory;
-use bilby_defender::{is_safe_active_data_target, BandwidthLimiter, Defender};
+use bilby_defender::{
+    is_safe_active_data_target, BandwidthLimiter, Defender, ViolationContext, REASON_AUTH_FAIL,
+    REASON_FTP_BOUNCE, REASON_PLAINTEXT_AUTH,
+};
 use bilby_vfs::{QuotaTracker, VfsError, VirtualFs, VirtualMount};
 use bilby_sec::hash::HashAlgorithm;
 
@@ -61,6 +64,7 @@ pub struct FtpControlSession {
     users: Arc<UserDirectory>,
     defender: Arc<Defender>,
     peer_ip: IpAddr,
+    proxied: bool,
     tls_active: bool,
     pbsz_set: bool,
     data_prot: DataProtection,
@@ -90,6 +94,7 @@ impl FtpControlSession {
             users,
             defender,
             peer_ip,
+            proxied: false,
             tls_active,
             pbsz_set: false,
             data_prot: if tls_active {
@@ -108,6 +113,17 @@ impl FtpControlSession {
             hash_algo: HashAlgorithm::Sha256,
             active_target: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_proxied(mut self, proxied: bool) -> Self {
+        self.proxied = proxied;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_proxied(&self) -> bool {
+        self.proxied
     }
 
     pub fn mark_tls_active(&mut self) {
@@ -214,10 +230,21 @@ impl FtpControlSession {
                     SessionAction::Reply(FtpReply::single(504, "Unsupported AUTH mechanism."))
                 }
             }
-            FtpCommand::Ccc => SessionAction::Reply(FtpReply::single(
-                534,
-                "Clear command channel disabled for security.",
-            )),
+            FtpCommand::Ccc => {
+                self.defender.record_violation_with_context(
+                    self.peer_ip,
+                    2,
+                    ViolationContext {
+                        user: self.authed_username().or(self.pending_user.as_deref()),
+                        reason: REASON_PLAINTEXT_AUTH,
+                        proxied: self.proxied,
+                    },
+                );
+                SessionAction::Reply(FtpReply::single(
+                    534,
+                    "Clear command channel disabled for security.",
+                ))
+            }
             FtpCommand::Pbsz(sz) => {
                 if !self.tls_active {
                     return SessionAction::Reply(FtpReply::single(503, "Use AUTH TLS first."));
@@ -262,6 +289,15 @@ impl FtpControlSession {
             FtpCommand::Opts(arg) => self.handle_opts(&arg),
             FtpCommand::User(username) => {
                 if !self.tls_active && !self.config.ftps.allow_plaintext_ftp {
+                    self.defender.record_violation_with_context(
+                        self.peer_ip,
+                        2,
+                        ViolationContext {
+                            user: Some(&username),
+                            reason: REASON_PLAINTEXT_AUTH,
+                            proxied: self.proxied,
+                        },
+                    );
                     return SessionAction::Reply(FtpReply::single(
                         530,
                         "TLS required before authentication; issue AUTH TLS first.",
@@ -315,6 +351,15 @@ impl FtpControlSession {
 
     fn handle_pass(&mut self, password: &str) -> SessionAction {
         if !self.tls_active && !self.config.ftps.allow_plaintext_ftp {
+            self.defender.record_violation_with_context(
+                self.peer_ip,
+                2,
+                ViolationContext {
+                    user: self.pending_user.as_deref(),
+                    reason: REASON_PLAINTEXT_AUTH,
+                    proxied: self.proxied,
+                },
+            );
             return SessionAction::Reply(FtpReply::single(
                 530,
                 "TLS required before authentication.",
@@ -337,7 +382,15 @@ impl FtpControlSession {
                 }
             }
         }
-        self.defender.record_violation(self.peer_ip, 1);
+        self.defender.record_violation_with_context(
+            self.peer_ip,
+            1,
+            ViolationContext {
+                user: Some(&username),
+                reason: REASON_AUTH_FAIL,
+                proxied: self.proxied,
+            },
+        );
         SessionAction::Reply(FtpReply::single(530, "Login incorrect."))
     }
 
@@ -407,7 +460,15 @@ impl FtpControlSession {
                     ));
                 }
                 if !is_safe_active_data_target(self.peer_ip, addr.ip(), false) {
-                    self.defender.record_violation(self.peer_ip, 3);
+                    self.defender.record_violation_with_context(
+                        self.peer_ip,
+                        3,
+                        ViolationContext {
+                            user: self.authed_username(),
+                            reason: REASON_FTP_BOUNCE,
+                            proxied: self.proxied,
+                        },
+                    );
                     return SessionAction::Reply(FtpReply::single(
                         501,
                         "Illegal active data address rejected.",
