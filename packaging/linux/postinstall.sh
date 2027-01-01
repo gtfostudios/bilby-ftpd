@@ -33,10 +33,15 @@ if ! id -u "$PKG_USER" >/dev/null 2>&1; then
   fi
 fi
 
-# 3. Ensure state and config directory permissions after user exists
-install -d -m 0750 -o "$PKG_USER" -g "$PKG_GROUP" "$STATE_DIR"
-install -d -m 0750 -o root -g "$PKG_GROUP" "$CONFIG_DIR"
-if [ -f "$CONFIG_FILE" ]; then
+# 3. Ensure state and config directory permissions after user exists without
+# clobbering custom operator ownership on pre-existing installations.
+if [ ! -d "$STATE_DIR" ]; then
+  install -d -m 0750 -o "$PKG_USER" -g "$PKG_GROUP" "$STATE_DIR"
+fi
+if [ ! -d "$CONFIG_DIR" ]; then
+  install -d -m 0750 -o root -g "$PKG_GROUP" "$CONFIG_DIR"
+fi
+if [ -f "$CONFIG_FILE" ] && [ "$(stat -c '%U:%G' "$CONFIG_FILE" 2>/dev/null || echo '')" = "root:root" ]; then
   chown "root:${PKG_GROUP}" "$CONFIG_FILE"
   chmod 0640 "$CONFIG_FILE"
 fi
