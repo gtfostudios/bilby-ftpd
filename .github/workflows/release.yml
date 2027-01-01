@@ -189,7 +189,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum bilby-ftpd-*.tar.gz bilby-ftpd-*.deb bilby-ftpd-*.rpm bilby-ftpd-*.zip bilby-ftpd-*.msi > SHA256SUMS
+          sha256sum bilby-ftpd-*.tar.gz bilby-ftpd_*.deb bilby-ftpd-*.rpm bilby-ftpd-*.zip bilby-ftpd-*.msi > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -197,7 +197,7 @@ jobs:
         with:
           files: |
             dist/bilby-ftpd-*.tar.gz
-            dist/bilby-ftpd-*.deb
+            dist/bilby-ftpd_*.deb
             dist/bilby-ftpd-*.rpm
             dist/bilby-ftpd-*.zip
             dist/bilby-ftpd-*.msi

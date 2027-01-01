@@ -133,6 +133,8 @@ pub fn bind_tuned_listener(
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    // Unix-only: Windows SO_REUSEADDR permits duplicate binds on active ports.
+    #[cfg(unix)]
     sock.set_reuse_address(true)?;
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);
@@ -174,6 +176,8 @@ pub fn bind_tuned_udp_socket(addr: SocketAddr, target_buf: usize) -> io::Result<
         Domain::IPV4
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    // Unix-only: Windows SO_REUSEADDR permits duplicate binds on active ports.
+    #[cfg(unix)]
     sock.set_reuse_address(true)?;
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);

@@ -351,7 +351,7 @@ pattern = "/private/*"
 allow = ["list"]
 deny = ["download", "delete"]
 "#,
-        home.path().display()
+        home.path().to_string_lossy().replace('\\', "/")
     ))
     .expect("parse TOML with acl_rules");
 

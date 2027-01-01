@@ -395,6 +395,7 @@ impl LatencyUs {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sample_proc_tree_self_is_nonzero() {
         let snap = sample_proc_tree(std::process::id()).expect("self proc tree");
