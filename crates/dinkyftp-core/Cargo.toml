@@ -1,0 +1,15 @@
+[package]
+name = "dinkyftp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core configuration, user/ACL/quota models, auth, and telemetry primitives for dinkyftpd"
+
+[dependencies]
+dinkyftp-math = { workspace = true, features = ["stats", "matchers"] }
+dinkyftp-net = { workspace = true, features = ["cidr"] }
+dinkyftp-sec = { workspace = true, features = ["ct", "hash", "auth", "argon2", "fs", "token"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }

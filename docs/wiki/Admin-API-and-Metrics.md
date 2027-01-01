@@ -1,13 +1,13 @@
 # Admin API and Metrics
 
-Use this guide to provision users and virtual folders live without restarting `bilby-ftpd`, inspect and unban hosts in Defender, and scrape Prometheus metrics.
+Use this guide to provision users and virtual folders live without restarting `dinkyftpd`, inspect and unban hosts in Defender, and scrape Prometheus metrics.
 
 ## Minimal Working Setup
 
-Enable the local loopback API in `bilby-ftpd.toml` and set `users_file` so API user changes persist across restarts:
+Enable the local loopback API in `dinkyftpd.toml` and set `users_file` so API user changes persist across restarts:
 
 ```toml
-users_file = "/etc/bilby-ftpd/users.toml"
+users_file = "/etc/dinkyftpd/users.toml"
 
 [api]
 enabled = true
@@ -18,10 +18,10 @@ legacy_v2_compat = true
 Export admin credentials (or pass them through systemd `LoadCredentialEncrypted`), fetch a Bearer token, and query status:
 
 ```sh
-curl -s http://127.0.0.1:8090/api/v1/token --user "$BILBY_ADMIN_USER:$BILBY_ADMIN_PASS"
+curl -s http://127.0.0.1:8090/api/v1/token --user "$DINKYFTP_ADMIN_USER:$DINKYFTP_ADMIN_PASS"
 # {"access_token":"<header>.<payload>.<signature>","token_type":"Bearer","expires_at":1767229200}
 
-TOKEN=$(curl -sf http://127.0.0.1:8090/api/v1/token --user "$BILBY_ADMIN_USER:$BILBY_ADMIN_PASS" | jq -r .access_token)
+TOKEN=$(curl -sf http://127.0.0.1:8090/api/v1/token --user "$DINKYFTP_ADMIN_USER:$DINKYFTP_ADMIN_PASS" | jq -r .access_token)
 curl -sf http://127.0.0.1:8090/api/v1/status -H "Authorization: Bearer $TOKEN"
 curl -sf http://127.0.0.1:8090/metrics
 ```
@@ -30,17 +30,17 @@ The default loopback listener is `127.0.0.1:8090` (`DEFAULT_ADMIN_BIND`). The HT
 
 ## Authentication and Credential Loading
 
-`GET /api/v1/token` (and `GET /api/v2/token` when enabled) requires HTTP Basic auth (`Authorization: Basic <base64(user:pass)>`). All other `/api/v1/*` and `/api/v2/*` routes require `Authorization: Bearer <access_token>`. Both checks use constant-time string comparison (`bilby_sec::ct::ct_eq_str`). `GET /metrics` requires no authentication.
+`GET /api/v1/token` (and `GET /api/v2/token` when enabled) requires HTTP Basic auth (`Authorization: Basic <base64(user:pass)>`). All other `/api/v1/*` and `/api/v2/*` routes require `Authorization: Bearer <access_token>`. Both checks use constant-time string comparison (`dinkyftp_sec::ct::ct_eq_str`). `GET /metrics` requires no authentication.
 
-Tokens are RFC 7519 HS256 JWTs signed with `BILBY_TOKEN_SECRET` (`bilby_sec::auth::sign_jwt_hs256_at`) and verified with `verify_jwt_hs256`. Each token carries an expiry timestamp (`expires_at`, default 3600 seconds) and requires `Authorization: Bearer <jwt>`. Keep `BILBY_TOKEN_SECRET` fixed across restarts if automation caches tokens. If `BILBY_TOKEN_SECRET` is unset, `bilby-ftpd` generates 32 random bytes at startup (64 hex characters), so previously issued tokens become invalid after a restart.
+Tokens are RFC 7519 HS256 JWTs signed with `DINKYFTP_TOKEN_SECRET` (`dinkyftp_sec::auth::sign_jwt_hs256_at`) and verified with `verify_jwt_hs256`. Each token carries an expiry timestamp (`expires_at`, default 3600 seconds) and requires `Authorization: Bearer <jwt>`. Keep `DINKYFTP_TOKEN_SECRET` fixed across restarts if automation caches tokens. If `DINKYFTP_TOKEN_SECRET` is unset, `dinkyftpd` generates 32 random bytes at startup (64 hex characters), so previously issued tokens become invalid after a restart.
 
 At startup, `load_api_credentials()` reads process environment variables first, then lets `$CREDENTIALS_DIRECTORY/admin.env` override any non-empty key:
 
 | Key | Fallback Default | Notes |
 | :--- | :--- | :--- |
-| `BILBY_ADMIN_USER` | `admin` | Username checked on `/token` Basic auth. |
-| `BILBY_ADMIN_PASS` | `change-me` | Password checked on `/token` Basic auth. Always override in production. |
-| `BILBY_TOKEN_SECRET` | 32 random CSPRNG bytes | Hex-encoded HMAC-SHA256 signing key for Bearer tokens. |
+| `DINKYFTP_ADMIN_USER` | `admin` | Username checked on `/token` Basic auth. |
+| `DINKYFTP_ADMIN_PASS` | `change-me` | Password checked on `/token` Basic auth. Always override in production. |
+| `DINKYFTP_TOKEN_SECRET` | 32 random CSPRNG bytes | Hex-encoded HMAC-SHA256 signing key for Bearer tokens. |
 
 Blank lines and `#` comments in `admin.env` are ignored, and surrounding single or double quotes around values are stripped.
 
@@ -71,7 +71,7 @@ Blank lines and `#` comments in `admin.env` are ignored, and surrounding single 
 ```json
 {
   "version": "0.1.0",
-  "server": "bilby-ftpd",
+  "server": "dinkyftpd",
   "sftp": {
     "enabled": true,
     "bind_addr": "0.0.0.0:2222"
@@ -91,7 +91,7 @@ Blank lines and `#` comments in `admin.env` are ignored, and surrounding single 
 
 ## Opt-In Legacy `/api/v2` Compatibility Routes
 
-When `api.legacy_v2_compat = true` (the default; also accepts the TOML alias `sftpgo_v2_compat`), `bilby-api` mounts `/api/v2/*` in `crates/bilby-api/src/compat.rs`. Setting `legacy_v2_compat = false` makes every `/api/v2/*` request return `404`.
+When `api.legacy_v2_compat = true` (the default; also accepts the TOML alias `sftpgo_v2_compat`), `dinkyftp-api` mounts `/api/v2/*` in `crates/dinkyftp-api/src/compat.rs`. Setting `legacy_v2_compat = false` makes every `/api/v2/*` request return `404`.
 
 The route paths match `/api/v1/*` (`token`, `status`, `connections`, `connections/{id}`, `defender/hosts`, `defender/hosts/{ip}`, `folders`, `folders/{name}`, `users`, `users/{username}`) with the same auth rules. The only payload difference is `GET /api/v2/status`, which adds these legacy keys alongside the native fields:
 
@@ -120,7 +120,7 @@ curl -sf -X POST http://127.0.0.1:8090/api/v1/users \
   -d '{
     "username": "alice",
     "status": 1,
-    "home_dir": "/var/lib/bilby-ftpd/alice",
+    "home_dir": "/var/lib/dinkyftpd/alice",
     "password": "replace-with-strong-password",
     "public_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey alice@workstation"],
     "permissions": {"/": ["list"], "/site_a": ["*"]},
@@ -132,7 +132,7 @@ API_USER=alice
 curl -sf -X PUT "http://127.0.0.1:8090/api/v1/users/$API_USER" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"username":"alice","status":1,"home_dir":"/var/lib/bilby-ftpd/alice","permissions":{"/":["list","download"]}}'
+  -d '{"username":"alice","status":1,"home_dir":"/var/lib/dinkyftpd/alice","permissions":{"/":["list","download"]}}'
 
 curl -sf -X DELETE "http://127.0.0.1:8090/api/v1/users/$API_USER" \
   -H "Authorization: Bearer $TOKEN"
@@ -140,13 +140,13 @@ curl -sf -X DELETE "http://127.0.0.1:8090/api/v1/users/$API_USER" \
 
 Request payload notes for `POST`/`PUT` on users:
 
-- Plaintext `password` values are hashed immediately with Argon2id (`bilby_core::auth::hash_password`), with a `sha256$<hex>` fallback only if Argon2id returns an error.
+- Plaintext `password` values are hashed immediately with Argon2id (`dinkyftp_core::auth::hash_password`), with a `sha256$<hex>` fallback only if Argon2id returns an error.
 - Omitting `password` (or sending an empty string) on `PUT` preserves the existing `password_hash` stored in `UserDirectory`.
 - Omitting `permissions["/"]` defaults the root permission list to `["list"]`. Virtual folder permissions default to `["list", "download"]` when no key matches `virtual_path`.
-- If a `virtual_folders` entry omits `mapped_path`, `bilby-api` looks up `name` in the in-memory named folders map and drops entries whose `name` is not found.
+- If a `virtual_folders` entry omits `mapped_path`, `dinkyftp-api` looks up `name` in the in-memory named folders map and drops entries whose `name` is not found.
 - Public user responses return `username`, `status` (`1` enabled, `0` disabled), `home_dir`, `permissions`, `virtual_folders` (count), and `public_keys_count`.
 
-When `users_file` is set in `bilby-ftpd.toml`, every user create, update, and delete sorts the user map by username and writes it atomically with mode `0600` using `bilby_sec::fs::atomic_write_file`. If `users_file` is unset, user changes live only in memory until the next restart. Named folder records from `/api/v1/folders` are held only in memory and are not written to `users_file`; pass `mapped_path` directly inside `virtual_folders` if you want folder mounts persisted with each user.
+When `users_file` is set in `dinkyftpd.toml`, every user create, update, and delete sorts the user map by username and writes it atomically with mode `0600` using `dinkyftp_sec::fs::atomic_write_file`. If `users_file` is unset, user changes live only in memory until the next restart. Named folder records from `/api/v1/folders` are held only in memory and are not written to `users_file`; pass `mapped_path` directly inside `virtual_folders` if you want folder mounts persisted with each user.
 
 Inspect and clear Defender bans over the API:
 
@@ -164,18 +164,18 @@ curl -sf -X DELETE http://127.0.0.1:8090/api/v1/defender/hosts/203.0.113.9 \
 
 | Metric | Type | Help Text |
 | :--- | :--- | :--- |
-| `bilby_ftpd_up` | `gauge` | `1 if bilby-ftpd is running` |
-| `bilby_defender_banned_hosts` | `gauge` | `Currently banned IPs` |
-| `bilby_active_connections` | `gauge` | `Active client sessions` |
-| `bilby_users_total` | `gauge` | `Live user accounts` |
+| `dinkyftpd_up` | `gauge` | `1 if dinkyftpd is running` |
+| `dinkyftp_defender_banned_hosts` | `gauge` | `Currently banned IPs` |
+| `dinkyftpd_active_connections` | `gauge` | `Active client sessions` |
+| `dinkyftpd_users_total` | `gauge` | `Live user accounts` |
 
 ## Common Pitfalls
 
-API changes vanish after restarting `bilby-ftpd`: verify `users_file` is set in `bilby-ftpd.toml` and that the service user has write permission to its parent directory (under systemd `ProtectSystem=strict`, add that directory to `ReadWritePaths=`).
+API changes vanish after restarting `dinkyftpd`: verify `users_file` is set in `dinkyftpd.toml` and that the service user has write permission to its parent directory (under systemd `ProtectSystem=strict`, add that directory to `ReadWritePaths=`).
 
 `404` on `/api/v2/*`: check that `api.legacy_v2_compat` is not set to `false`. New scripts should target `/api/v1/*`.
 
-`401` after restarting the daemon: if `BILBY_TOKEN_SECRET` is unset, a new random signing key is generated on every boot. Request a new token from `/api/v1/token` or pin `BILBY_TOKEN_SECRET` inside `admin.env`.
+`401` after restarting the daemon: if `DINKYFTP_TOKEN_SECRET` is unset, a new random signing key is generated on every boot. Request a new token from `/api/v1/token` or pin `DINKYFTP_TOKEN_SECRET` inside `admin.env`.
 
 ## See Also
 

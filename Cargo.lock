@@ -91,6 +91,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -148,154 +154,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bilby-api"
-version = "0.1.0"
-dependencies = [
- "bilby-core",
- "bilby-defender",
- "bilby-sec",
- "serde",
- "serde_json",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bilby-bench"
-version = "0.1.0"
-dependencies = [
- "bilby-core",
- "bilby-defender",
- "bilby-math",
- "bilby-net",
- "bilby-sec",
- "bilby-sftp",
- "rand",
- "russh",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "bilby-core"
-version = "0.1.0"
-dependencies = [
- "bilby-math",
- "bilby-net",
- "bilby-sec",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "bilby-defender"
-version = "0.1.0"
-dependencies = [
- "bilby-net",
- "bilby-sec",
- "rand",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bilby-ftp"
-version = "0.1.0"
-dependencies = [
- "bilby-core",
- "bilby-defender",
- "bilby-net",
- "bilby-sec",
- "bilby-vfs",
- "rustls",
- "rustls-pemfile",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bilby-ftpd"
-version = "0.1.0"
-dependencies = [
- "bilby-api",
- "bilby-core",
- "bilby-defender",
- "bilby-ftp",
- "bilby-net",
- "bilby-sec",
- "bilby-sftp",
- "rand",
- "serde_json",
- "tokio",
- "tracing-subscriber",
- "windows-service",
-]
-
-[[package]]
-name = "bilby-math"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "regex",
-]
-
-[[package]]
-name = "bilby-net"
-version = "0.1.0"
-dependencies = [
- "socket2 0.5.10",
-]
-
-[[package]]
-name = "bilby-sec"
-version = "0.1.0"
-dependencies = [
- "argon2 0.5.3",
- "base64",
- "md-5",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
-]
-
-[[package]]
-name = "bilby-sftp"
-version = "0.1.0"
-dependencies = [
- "bilby-core",
- "bilby-defender",
- "bilby-net",
- "bilby-vfs",
- "rand",
- "russh",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "bilby-vfs"
-version = "0.1.0"
-dependencies = [
- "bilby-core",
- "bilby-sec",
- "cap-std",
- "rustix",
- "tempfile",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,6 +175,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -483,6 +354,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cpubits"
@@ -671,6 +551,155 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
+]
+
+[[package]]
+name = "dinkyftp-api"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-core",
+ "dinkyftp-defender",
+ "dinkyftp-sec",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dinkyftp-bench"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-core",
+ "dinkyftp-defender",
+ "dinkyftp-math",
+ "dinkyftp-net",
+ "dinkyftp-sec",
+ "dinkyftp-sftp",
+ "rand",
+ "russh",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "dinkyftp-core"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-math",
+ "dinkyftp-net",
+ "dinkyftp-sec",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "dinkyftp-defender"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-net",
+ "dinkyftp-sec",
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dinkyftp-ftp"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-core",
+ "dinkyftp-defender",
+ "dinkyftp-net",
+ "dinkyftp-sec",
+ "dinkyftp-vfs",
+ "rustls",
+ "rustls-pemfile",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dinkyftp-math"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "regex",
+]
+
+[[package]]
+name = "dinkyftp-net"
+version = "0.1.0"
+dependencies = [
+ "socket2 0.5.10",
+]
+
+[[package]]
+name = "dinkyftp-sec"
+version = "0.1.0"
+dependencies = [
+ "argon2 0.5.3",
+ "base64",
+ "blake3",
+ "md-5",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
+name = "dinkyftp-sftp"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-core",
+ "dinkyftp-defender",
+ "dinkyftp-net",
+ "dinkyftp-vfs",
+ "rand",
+ "russh",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "dinkyftp-vfs"
+version = "0.1.0"
+dependencies = [
+ "cap-std",
+ "dinkyftp-core",
+ "dinkyftp-sec",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
+name = "dinkyftpd"
+version = "0.1.0"
+dependencies = [
+ "dinkyftp-api",
+ "dinkyftp-core",
+ "dinkyftp-defender",
+ "dinkyftp-ftp",
+ "dinkyftp-net",
+ "dinkyftp-sec",
+ "dinkyftp-sftp",
+ "rand",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "windows-service",
 ]
 
 [[package]]

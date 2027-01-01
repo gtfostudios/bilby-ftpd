@@ -1,11 +1,11 @@
 #!/bin/sh
 set -e
 
-PKG_USER="bilby-ftpd"
-PKG_GROUP="bilby-ftpd"
-STATE_DIR="/var/lib/bilby-ftpd"
-CONFIG_DIR="/etc/bilby-ftpd"
-CONFIG_FILE="/etc/bilby-ftpd/bilby-ftpd.toml"
+PKG_USER="dinkyftpd"
+PKG_GROUP="dinkyftpd"
+STATE_DIR="/var/lib/dinkyftpd"
+CONFIG_DIR="/etc/dinkyftpd"
+CONFIG_FILE="/etc/dinkyftpd/dinkyftpd.toml"
 
 # 1. Pick nologin shell path across Debian/Ubuntu and RHEL/Fedora
 if [ -x /usr/sbin/nologin ]; then
@@ -49,5 +49,5 @@ fi
 # 4. Reload systemd and restart only if already active (container-safe)
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
-  systemctl try-restart bilby-ftpd.service || true
+  systemctl try-restart dinkyftpd.service || true
 fi

@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Bootstraps and manages the bilby-ftpd native Windows Service.
+    Bootstraps and manages the dinkyftpd native Windows Service.
 
 .DESCRIPTION
-    Initializes C:\ProgramData\bilby-ftpd directories, default TOML configuration,
+    Initializes C:\ProgramData\dinkyftpd directories, default TOML configuration,
     empty users.toml, generated admin API credentials, strict NTFS ACLs, service
     startup mode, and optional Windows Firewall rules.
 
@@ -22,8 +22,8 @@ param(
     [ValidateSet("init", "start", "stop", "restart", "status", "firewall", "remove-firewall")]
     [string]$Action,
 
-    [string]$ServiceName = "BilbyFtpd",
-    [string]$DataRoot = "C:\ProgramData\bilby-ftpd",
+    [string]$ServiceName = "DinkyFTPDFtpd",
+    [string]$DataRoot = "C:\ProgramData\dinkyftpd",
     [int]$SftpPort = 2222,
     [int]$FtpsPort = 2121,
     [string]$AdminUser = "admin",
@@ -54,10 +54,10 @@ function New-RandomHex {
     return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
 }
 
-function Add-BilbyFirewallRules {
+function Add-DinkyFTPDFirewallRules {
     param([int]$Sftp, [int]$Ftps)
-    $sftpName = "bilby-ftpd SFTP ($Sftp/TCP)"
-    $ftpsName = "bilby-ftpd FTPS ($Ftps/TCP)"
+    $sftpName = "dinkyftpd SFTP ($Sftp/TCP)"
+    $ftpsName = "dinkyftpd FTPS ($Ftps/TCP)"
 
     if (-not (Get-NetFirewallRule -DisplayName $sftpName -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -DisplayName $sftpName -Direction Inbound -Protocol TCP -LocalPort $Sftp -Action Allow | Out-Null
@@ -68,13 +68,13 @@ function Add-BilbyFirewallRules {
     Write-Host "Firewall rules ensured: '$sftpName', '$ftpsName'."
 }
 
-function Remove-BilbyFirewallRules {
-    $rules = Get-NetFirewallRule -DisplayName "bilby-ftpd *" -ErrorAction SilentlyContinue
+function Remove-DinkyFTPDFirewallRules {
+    $rules = Get-NetFirewallRule -DisplayName "dinkyftpd *" -ErrorAction SilentlyContinue
     if ($rules) {
         $rules | Remove-NetFirewallRule
-        Write-Host "Removed bilby-ftpd firewall rules."
+        Write-Host "Removed dinkyftpd firewall rules."
     } else {
-        Write-Host "No bilby-ftpd firewall rules found."
+        Write-Host "No dinkyftpd firewall rules found."
     }
 }
 
@@ -92,16 +92,16 @@ switch ($Action) {
         }
 
         # 2. Seed configuration template and empty users.toml if absent.
-        $configFile = Join-Path $configDir "bilby-ftpd.toml"
+        $configFile = Join-Path $configDir "dinkyftpd.toml"
         if (-not (Test-Path $configFile)) {
             $scriptParent = Split-Path -Parent $PSScriptRoot
             $templateCandidates = @(
-                (Join-Path $scriptParent "config\bilby-ftpd.toml.example"),
-                (Join-Path $PSScriptRoot "bilby-ftpd.toml.example")
+                (Join-Path $scriptParent "config\dinkyftpd.toml.example"),
+                (Join-Path $PSScriptRoot "dinkyftpd.toml.example")
             )
             $template = $templateCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
             if (-not $template) {
-                throw "Could not locate bilby-ftpd.toml.example next to setup.ps1."
+                throw "Could not locate dinkyftpd.toml.example next to setup.ps1."
             }
             Copy-Item -Path $template -Destination $configFile
             Write-Host "Created $configFile from template."
@@ -125,9 +125,9 @@ switch ($Action) {
             $pw = if ($AdminPassword) { $AdminPassword } else { New-RandomHex -ByteCount 24 }
             $secret = if ($TokenSecret) { $TokenSecret } else { New-RandomHex -ByteCount 32 }
             $envContent = @(
-                "BILBY_ADMIN_USER=$AdminUser"
-                "BILBY_ADMIN_PASS=$pw"
-                "BILBY_TOKEN_SECRET=$secret"
+                "DINKYFTP_ADMIN_USER=$AdminUser"
+                "DINKYFTP_ADMIN_PASS=$pw"
+                "DINKYFTP_TOKEN_SECRET=$secret"
             ) -join "`n"
             [System.IO.File]::WriteAllText($adminEnv, "$envContent`n", $utf8NoBom)
             Write-Host "Generated admin credentials in $adminEnv."
@@ -153,7 +153,7 @@ switch ($Action) {
 
         # 6. Optionally open Windows Firewall ports.
         if ($OpenFirewall) {
-            Add-BilbyFirewallRules -Sftp $SftpPort -Ftps $FtpsPort
+            Add-DinkyFTPDFirewallRules -Sftp $SftpPort -Ftps $FtpsPort
         }
 
         Write-Host ""
@@ -191,16 +191,16 @@ switch ($Action) {
             exit 1
         }
         $svc | Select-Object Name, Status, StartType
-        Get-Process -Name "bilby-ftpd" -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, WorkingSet64, Threads
+        Get-Process -Name "dinkyftpd" -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, WorkingSet64, Threads
     }
 
     "firewall" {
         Assert-Admin
-        Add-BilbyFirewallRules -Sftp $SftpPort -Ftps $FtpsPort
+        Add-DinkyFTPDFirewallRules -Sftp $SftpPort -Ftps $FtpsPort
     }
 
     "remove-firewall" {
         Assert-Admin
-        Remove-BilbyFirewallRules
+        Remove-DinkyFTPDFirewallRules
     }
 }

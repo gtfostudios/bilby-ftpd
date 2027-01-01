@@ -1,0 +1,19 @@
+[package]
+name = "dinkyftp-defender"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Adaptive brute-force, DoS, bandwidth throttling, and FTP-bounce defense engine for dinkyftpd"
+
+[dependencies]
+dinkyftp-net = { workspace = true, features = ["cidr", "ssrf", "ratelimit"] }
+dinkyftp-sec = { workspace = true, features = ["hash"] }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { workspace = true }

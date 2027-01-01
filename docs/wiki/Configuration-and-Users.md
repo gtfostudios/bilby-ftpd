@@ -1,18 +1,18 @@
 # Configuration and Users
 
-This guide covers every TOML section, key, default value, user field, quota setting, permission token, and CIDR rule parsed by `bilby-core` in `bilby-ftpd` v0.1.0.
+This guide covers every TOML section, key, default value, user field, quota setting, permission token, and CIDR rule parsed by `dinkyftp-core` in `dinkyftpd` v0.1.0.
 
 ## Minimal Working Setup
 
-Save this baseline to `/etc/bilby-ftpd/bilby-ftpd.toml` and split accounts into `users.toml` so API mutations persist cleanly without rewriting your server settings:
+Save this baseline to `/etc/dinkyftpd/dinkyftpd.toml` and split accounts into `users.toml` so API mutations persist cleanly without rewriting your server settings:
 
 ```toml
-users_file = "/etc/bilby-ftpd/users.toml"
+users_file = "/etc/dinkyftpd/users.toml"
 
 [sftp]
 enabled = true
 bind_addr = "0.0.0.0:2223"
-host_key_path = "/etc/bilby-ftpd/ssh_host_ed25519_key"
+host_key_path = "/etc/dinkyftpd/ssh_host_ed25519_key"
 max_auth_tries = 3
 idle_timeout_secs = 300
 
@@ -23,8 +23,8 @@ allow_plaintext_ftp = false
 require_tls_session_resumption = true
 allow_active_mode = false
 passive_port_range = [50000, 50100]
-tls_cert_path = "/etc/bilby-ftpd/tls_cert.pem"
-tls_key_path = "/etc/bilby-ftpd/tls_key.pem"
+tls_cert_path = "/etc/dinkyftpd/tls_cert.pem"
+tls_key_path = "/etc/dinkyftpd/tls_key.pem"
 
 [defender]
 enabled = true
@@ -40,7 +40,7 @@ bind_addr = "127.0.0.1:8091"
 legacy_v2_compat = true
 ```
 
-Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091` for side-by-side testing. Built-in code defaults use `2222`, `2121`, and `8090` as listed in the tables below.
+Note that `deploy/dinkyftpd.toml.example` uses ports `2223`, `2123`, and `8091` for side-by-side testing. Built-in code defaults use `2222`, `2121`, and `8090` as listed in the tables below.
 
 ## Top-Level Keys
 
@@ -56,8 +56,8 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | :--- | :--- | :--- | :--- |
 | `enabled` | bool | `true` | Enables the SFTP v3 listener. |
 | `bind_addr` | string | `"0.0.0.0:2222"` | TCP socket address to bind. |
-| `host_key_path` | path | `"/etc/bilby-ftpd/ssh_host_ed25519_key"` | Ed25519 SSH host key path. |
-| `max_auth_tries` | integer | `3` | Maximum authentication attempts per SSH connection enforced by `bilby-sftp`. |
+| `host_key_path` | path | `"/etc/dinkyftpd/ssh_host_ed25519_key"` | Ed25519 SSH host key path. |
+| `max_auth_tries` | integer | `3` | Maximum authentication attempts per SSH connection enforced by `dinkyftp-sftp`. |
 | `idle_timeout_secs` | integer | `300` | Idle session timeout in seconds. |
 
 ## `[ftps]`
@@ -71,8 +71,8 @@ Note that `deploy/bilby-ftpd.toml.example` uses ports `2223`, `2123`, and `8091`
 | `require_tls_session_resumption` | bool | `true` | Requires data-channel TLS handshakes to resume the control-channel session (backed by `ServerSessionMemoryCache` and `Ticketer`). |
 | `allow_active_mode` | bool | `false` | Disables `PORT`/`EPRT` active mode by default. |
 | `passive_port_range` | `[u16, u16]` | `[50000, 50100]` | Inclusive TCP port range for passive data listeners. |
-| `tls_cert_path` | path | `"/etc/bilby-ftpd/tls_cert.pem"` | PEM certificate chain path. |
-| `tls_key_path` | path | `"/etc/bilby-ftpd/tls_key.pem"` | PEM private key path. |
+| `tls_cert_path` | path | `"/etc/dinkyftpd/tls_cert.pem"` | PEM certificate chain path. |
+| `tls_key_path` | path | `"/etc/dinkyftpd/tls_key.pem"` | PEM private key path. |
 
 ## `[defender]`
 
@@ -117,7 +117,7 @@ Example `users.toml` entry with a virtual folder, ACL rule, and quota:
 [[users]]
 username = "alice"
 enabled = true
-home_dir = "/var/lib/bilby-ftpd/data/alice"
+home_dir = "/var/lib/dinkyftpd/data/alice"
 public_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey alice@workstation"]
 permissions = ["list", "download", "upload", "create_dirs", "overwrite"]
 allowed_cidrs = ["198.51.100.0/24"]
@@ -125,7 +125,7 @@ denied_cidrs = ["198.51.100.99/32"]
 
 [[users.virtual_folders]]
 virtual_path = "/shared"
-physical_path = "/var/lib/bilby-ftpd/shared"
+physical_path = "/var/lib/dinkyftpd/shared"
 permissions = ["list", "download"]
 
 [[users.acl_rules]]
@@ -144,7 +144,7 @@ download_bandwidth_kbps = 0
 
 `acl_rules` entries accept `pattern` (glob string), `allow` (permission token array), and `deny` (permission token array).
 
-`quota` accepts `max_bytes`, `max_files`, `upload_bandwidth_kbps`, and `download_bandwidth_kbps`. Every field defaults to `0` (unlimited). `SftpBandwidthThrottle` enforces upload and download limits in `bilby-sftp`.
+`quota` accepts `max_bytes`, `max_files`, `upload_bandwidth_kbps`, and `download_bandwidth_kbps`. Every field defaults to `0` (unlimited). `SftpBandwidthThrottle` enforces upload and download limits in `dinkyftp-sftp`.
 
 ## Permission Tokens and ACL Semantics
 
@@ -164,13 +164,13 @@ download_bandwidth_kbps = 0
 | `chmod` | `1 << 8` | Change file mode bits. |
 | `symlink`, `create_symlinks` | `1 << 9` | Create symlinks. |
 
-In `bilby-core`, `CompiledAclRule` compiles TOML `acl_rules` glob patterns into linear-time `O(n)` ASCII NFAs via `bilby-math::matchers` (256-byte pattern limit, 64 KiB NFA limit) to prevent regex denial-of-service. When evaluating rules, all matching `allow` bits accumulate, all matching `deny` bits accumulate, and `deny` always wins over `allow`.
+In `dinkyftp-core`, `CompiledAclRule` compiles TOML `acl_rules` glob patterns into linear-time `O(n)` ASCII NFAs via `dinkyftp-math::matchers` (256-byte pattern limit, 64 KiB NFA limit) to prevent regex denial-of-service. When evaluating rules, all matching `allow` bits accumulate, all matching `deny` bits accumulate, and `deny` always wins over `allow`.
 
 ## IP CIDR Rules and Password Verification
 
 `is_ip_allowed_for_user` evaluates `denied_cidrs` first, then `allowed_cidrs`. If either list contains a malformed CIDR entry, verification fails closed and denies the login.
 
-Password checks run in constant time through `bilby-sec`. Generate new hashes with `bilby-ftpd hash-password`, which produces salted OWASP Argon2id PHC strings (`$argon2id$...`). Legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` formats are also verified so migrated accounts keep working.
+Password checks run in constant time through `dinkyftp-sec`. Generate new hashes with `dinkyftpd hash-password`, which produces salted OWASP Argon2id PHC strings (`$argon2id$...`). Legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` formats are also verified so migrated accounts keep working.
 
 ## Persistence and `SIGHUP` Reloads
 
@@ -187,7 +187,7 @@ If `users_file` points to a path that does not exist yet at startup, `ServerConf
 ## See Also
 
 - [[Getting Started|Getting-Started]]
-- [[bilby-ftpd|bilby-ftpd]]
-- [[bilby-ftpd-migrate|bilby-ftpd-migrate]]
+- [[dinkyftpd|dinkyftpd]]
+- [[dinkyftpd-migrate|dinkyftpd-migrate]]
 - [[SFTP and Virtual Filesystem|SFTP-and-Virtual-Filesystem]]
 - [[Admin API and Metrics|Admin-API-and-Metrics]]

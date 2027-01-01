@@ -1,6 +1,6 @@
-# `bilby-ftpd` Benchmarks
+# `dinkyftpd` Benchmarks
 
-All measurements are raw, reproducible, and captured with real release binaries. We split results into two hardware profiles: an ARM64 Raspberry Pi 5 oracle for head-to-head idle footprint against SFTPGo, and an x86_64 Linux workstation running all four `bilby-bench` workload suites.
+All measurements are raw, reproducible, and captured with real release binaries. We split results into two hardware profiles: an ARM64 Raspberry Pi 5 oracle for head-to-head idle footprint against SFTPGo, and an x86_64 Linux workstation running all four `dinkyftp-bench` workload suites.
 
 ## Hardware Profile 1: ARM64 Edge Oracle (Raspberry Pi 5)
 
@@ -15,10 +15,10 @@ All measurements are raw, reproducible, and captured with real release binaries.
 | Server | Version | Lang | Binary Size | Idle `VmRSS` | Idle `Pss` | Private (`Anon+Swap`) | Peak `VmHWM` | Threads | `VmSize` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | SFTPGo (live oracle) | `2.7.6` | Go | `50.72 MiB` | `24.85 MiB` | `23.46 MiB` | `25.61 MiB` (`12.96 + 12.65` swap) | `59.69 MiB` | `10` | `1.89 GiB` |
-| `bilby-ftpd` (v0.1.0 initial) | `0.1.0` | Rust | `5.32 MiB` | `13.03 MiB` | `11.39 MiB` | `8.41 MiB` (`0` swap) | `15.60 MiB` | `5` | `275 MiB` |
-| `bilby-ftpd` (v0.1.0 tuned + fat LTO) | `0.1.0` | Rust | **`5.07 MiB`** (10.0x smaller) | **`8.09 MiB`** (3.1x lower) | **`6.52 MiB`** (3.6x lower) | **`4.36 MiB`** (`0` swap, 5.9x lower) | **`10.39 MiB`** (5.7x lower) | **`3`** (3.3x fewer) | **`139 MiB`** (13.9x smaller) |
+| `dinkyftpd` (v0.1.0 initial) | `0.1.0` | Rust | `5.32 MiB` | `13.03 MiB` | `11.39 MiB` | `8.41 MiB` (`0` swap) | `15.60 MiB` | `5` | `275 MiB` |
+| `dinkyftpd` (v0.1.0 tuned + fat LTO) | `0.1.0` | Rust | **`5.07 MiB`** (10.0x smaller) | **`8.09 MiB`** (3.1x lower) | **`6.52 MiB`** (3.6x lower) | **`4.36 MiB`** (`0` swap, 5.9x lower) | **`10.39 MiB`** (5.7x lower) | **`3`** (3.3x fewer) | **`139 MiB`** (13.9x smaller) |
 
-Honest trade-off: SFTPGo ships a web admin UI, event-driven workflow automation, and built-in cloud object-storage backends (S3, GCS, Azure Blob). `bilby-ftpd` focuses strictly on local/POSIX virtual filesystems, low memory overhead, and `#![forbid(unsafe_code)]`.
+Honest trade-off: SFTPGo ships a web admin UI, event-driven workflow automation, and built-in cloud object-storage backends (S3, GCS, Azure Blob). `dinkyftpd` focuses strictly on local/POSIX virtual filesystems, low memory overhead, and `#![forbid(unsafe_code)]`.
 
 ### Live Encrypted SFTP Streaming (16 MiB Random Payload)
 
@@ -40,7 +40,7 @@ Post-transfer footprint on the idle Pi 5 was `10.41 MiB` `VmRSS` and `14.41 MiB`
 
 ## Hardware Profile 2: x86_64 Linux Workload Suite
 
-All four `bilby-bench` workloads were executed against release `target/release/bilby-ftpd` v0.1.0 with `ulimit -n 65536` (default soft limit was `1024`).
+All four `dinkyftp-bench` workloads were executed against release `target/release/dinkyftpd` v0.1.0 with `ulimit -n 65536` (default soft limit was `1024`).
 
 - CPU: `Intel(R) Core(TM) i9-14900K` (32 logical CPUs)
 - RAM: `47.0 GiB`
@@ -49,7 +49,7 @@ All four `bilby-bench` workloads were executed against release `target/release/b
 - Tooling: `rustc 1.93.1`, `OpenSSH 10.2p1`, `OpenSSL 3.5.5`
 - Open-file limit: `65536`
 
-### Idle Baseline (`bilby-ftpd` v0.1.0, `x86_64`)
+### Idle Baseline (`dinkyftpd` v0.1.0, `x86_64`)
 
 | Binary Size | `VmRSS` | `Pss` | Private (`Clean+Dirty+Swap`) | `VmHWM` | `VmSize` | Threads |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -98,7 +98,7 @@ Probe latency from a separate client while all 500 sessions stayed open:
 
 ### Workload 4: Defender Rotating-IP Stress
 
-**Layer A: Direct `bilby_defender::Defender` engine** (`max_tracked_ips = 16,384`, empty exempt list, rotating public IPv4 and IPv6 addresses):
+**Layer A: Direct `dinkyftp_defender::Defender` engine** (`max_tracked_ips = 16,384`, empty exempt list, rotating public IPv4 and IPv6 addresses):
 
 | Mode | Events | Wall ms | Throughput | `tracked_count` | Valid-IP `is_banned` checks | p50 (us) | p99 (us) | max (us) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -117,13 +117,13 @@ Across all 125,000 rotating IP events, harness RSS moved by only `+932 KiB` (`81
 
 ### Head-to-Head Explicit FTPS Comparison (`x86_64` Linux)
 
-Captured on the same `x86_64` host (`Intel(R) Core(TM) i9-14900K`, 32 logical CPUs, `47.0 GiB` RAM, kernel `6.18.58.1-microsoft-standard-WSL2`, `ext4` `/var/tmp`, `ulimit -n 65536`) using the same ephemeral ECDSA P-256 CA and leaf certificate and the same `bilby-bench --external-ftps` Rust client.
+Captured on the same `x86_64` host (`Intel(R) Core(TM) i9-14900K`, 32 logical CPUs, `47.0 GiB` RAM, kernel `6.18.58.1-microsoft-standard-WSL2`, `ext4` `/var/tmp`, `ulimit -n 65536`) using the same ephemeral ECDSA P-256 CA and leaf certificate and the same `dinkyftp-bench --external-ftps` Rust client.
 
-All four binaries are dynamically linked against glibc on Linux. `bilby-ftpd` v0.1.0 grew from `7.01 MiB` (`7,346,448` B) in the earlier workload run above to `8.53 MiB` (`8,939,816` B, commit `5e4afaa`) after adding JWT HS256, ACL rules, SFTP extensions, and PROXY Protocol v1/v2.
+All four binaries are dynamically linked against glibc on Linux. `dinkyftpd` v0.1.0 grew from `7.01 MiB` (`7,346,448` B) in the earlier workload run above to `8.53 MiB` (`8,939,816` B, commit `5e4afaa`) after adding JWT HS256, ACL rules, SFTP extensions, and PROXY Protocol v1/v2.
 
 | Server | Version | Lang / Model | Stripped Bin | TLS | Idle `Pss` | Idle `VmRSS` | Idle Procs / Thr |
 | :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
-| `bilby-ftpd` | `0.1.0` (`5e4afaa`) | Rust (Tokio + `rustls`/`aws-lc-rs`) | `8.53 MiB` | `TLSv1_3` | `4.96 MiB` (`5,075 KiB`) | `7.39 MiB` (`7,572 KiB`) | `1 / 3` |
+| `dinkyftpd` | `0.1.0` (`5e4afaa`) | Rust (Tokio + `rustls`/`aws-lc-rs`) | `8.53 MiB` | `TLSv1_3` | `4.96 MiB` (`5,075 KiB`) | `7.39 MiB` (`7,572 KiB`) | `1 / 3` |
 | ProFTPD | `1.3.9` (Ubuntu 26.04 deb) | C (fork-per-conn + OpenSSL 3.x) | `1.09 MiB` + `0.25 MiB` `mod_tls.so` (`1.33 MiB` total) | `TLSv1_3` | `n/a` (non-dumpable) | `12.64 MiB` (`12,948 KiB`) | `1 / 1` |
 | Pure-FTPd | `1.0.50-2.2build4` (Ubuntu 26.04 deb) | C (2-proc privsep + OpenSSL 3.x + libsodium) | `0.19 MiB` (`194,240` B) | `TLSv1_3` | `2.73 MiB` (`2,796 KiB`) | `8.70 MiB` (`8,908 KiB`) | `1 / 1` |
 | unFTP | `0.19.0` (`libunftp 0.27.2`, GitHub release) | Rust (Tokio + `rustls`) | `13.36 MiB` (`15.94 MiB` unstripped) | `TLSv1_2` | `4.28 MiB` (`4,386 KiB`) | `6.88 MiB` (`7,044 KiB`) | `1 / 34` |
@@ -132,7 +132,7 @@ All four binaries are dynamically linked against glibc on Linux. `bilby-ftpd` v0
 
 | Server | 1 GiB Upload | UL CPU ms | UL CPU % / GiB/s | 1 GiB Download | DL CPU ms | DL CPU % / GiB/s |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bilby-ftpd` | `1,649.1 MiB/s` (`1.61 GiB/s`, `620.9 ms`) | `440` (`220u / 220s`) | `44.0%` | **`3,094.2 MiB/s`** (`3.02 GiB/s`, `330.9 ms`) | **`320`** (`190u / 130s`) | **`32.0%`** |
+| `dinkyftpd` | `1,649.1 MiB/s` (`1.61 GiB/s`, `620.9 ms`) | `440` (`220u / 220s`) | `44.0%` | **`3,094.2 MiB/s`** (`3.02 GiB/s`, `330.9 ms`) | **`320`** (`190u / 130s`) | **`32.0%`** |
 | ProFTPD | `1,687.4 MiB/s` (`1.65 GiB/s`, `606.9 ms`) | `590` (`230u / 360s`) | `59.0%` | `1,801.5 MiB/s` (`1.76 GiB/s`, `568.4 ms`) | `560` (`230u / 330s`) | `56.0%` |
 | Pure-FTPd | **`2,324.6 MiB/s`** (`2.27 GiB/s`, `440.5 ms`) | **`430`** (`170u / 260s`) | **`43.0%`** | `2,606.7 MiB/s` (`2.55 GiB/s`, `392.8 ms`) | `340` (`210u / 130s`) | `34.0%` |
 | unFTP | `234.2 MiB/s` (`0.23 GiB/s`, `4,373.2 ms`) | `4,680` (`880u / 3,800s`) | `468.0%` | `207.1 MiB/s` (`0.20 GiB/s`, `4,943.6 ms`) | `4,870` (`880u / 3,990s`) | `487.0%` |
@@ -141,59 +141,59 @@ All four binaries are dynamically linked against glibc on Linux. `bilby-ftpd` v0
 
 | Server | 100c Total `Pss` / `VmRSS` | 100c `ΔPss` / `ΔRSS` per conn (Procs / Thr) | 500c Total `Pss` / `VmRSS` | 500c `ΔPss` / `ΔRSS` per conn (Procs / Thr) |
 | :--- | ---: | ---: | ---: | ---: |
-| `bilby-ftpd` | `46.47 MiB` / `48.91 MiB` | `413.6 KiB` / `413.6 KiB` (`1 / 3`) | `57.12 MiB` / `59.56 MiB` | **`21.8 KiB`** / **`21.8 KiB`** (`1 / 3`) |
+| `dinkyftpd` | `46.47 MiB` / `48.91 MiB` | `413.6 KiB` / `413.6 KiB` (`1 / 3`) | `57.12 MiB` / `59.56 MiB` | **`21.8 KiB`** / **`21.8 KiB`** (`1 / 3`) |
 | ProFTPD | `n/a` / `946.89 MiB` | `n/a` / `9,566.6 KiB` (`101 / 101`) | `n/a` / `4,733.01 MiB` | `n/a` / `9,667.2 KiB` (`501 / 501`) |
 | Pure-FTPd | `84.24 MiB` / `1,367.14 MiB` | `834.7 KiB` / `13,910.5 KiB` (`201 / 201`) | `387.66 MiB` / `6,801.53 MiB` | `788.3 KiB` / `13,911.7 KiB` (`1,001 / 1,001`) |
 | unFTP | `8.84 MiB` / `11.44 MiB` | `30.0 KiB` / `30.0 KiB` (`1 / 36`) | `20.66 MiB` / `23.25 MiB` | `24.2 KiB` / `24.2 KiB` (`1 / 36`) |
 
 Notes on memory accounting and measurement parity:
 
-- `bilby-ftpd` verifies passwords with OWASP Argon2id (`m=19456, t=2, p=1`), which warms glibc malloc arenas during the rapid 100-login burst (`6.08 MiB` to `46.47 MiB` `Pss`, `413.6 KiB/conn` measured across that burst). After the 100-session tier closes and arenas are warm, opening 500 sessions moves `Pss` from the warm 0-session baseline of `46.48 MiB` to `57.12 MiB` (`21.8 KiB/conn` incremental across `1` process and `3` threads). Averaged from the cold 100c baseline (`6,227 KiB`) to the 500c snapshot (`58,494 KiB`) including the Argon2id arenas, the total cost is `104.53 KiB/conn`.
-- ProFTPD marks its processes non-dumpable, so `/proc/<pid>/smaps_rollup` is unreadable as an unprivileged user; `bilby-bench` reports `Pss` as `n/a` rather than `0` when `smaps_readable_count < process_count`. Summed `VmRSS` across `101` and `501` forked processes double-counts shared OpenSSL and libc pages (`946.89 MiB` at 100c, `4,733.01 MiB` at 500c). It was run unprivileged without `DefaultRoot`, with `ControlsEngine off`, `TLSOptions NoSessionReuseRequired`, and SHA-512 crypt auth.
+- `dinkyftpd` verifies passwords with OWASP Argon2id (`m=19456, t=2, p=1`), which warms glibc malloc arenas during the rapid 100-login burst (`6.08 MiB` to `46.47 MiB` `Pss`, `413.6 KiB/conn` measured across that burst). After the 100-session tier closes and arenas are warm, opening 500 sessions moves `Pss` from the warm 0-session baseline of `46.48 MiB` to `57.12 MiB` (`21.8 KiB/conn` incremental across `1` process and `3` threads). Averaged from the cold 100c baseline (`6,227 KiB`) to the 500c snapshot (`58,494 KiB`) including the Argon2id arenas, the total cost is `104.53 KiB/conn`.
+- ProFTPD marks its processes non-dumpable, so `/proc/<pid>/smaps_rollup` is unreadable as an unprivileged user; `dinkyftp-bench` reports `Pss` as `n/a` rather than `0` when `smaps_readable_count < process_count`. Summed `VmRSS` across `101` and `501` forked processes double-counts shared OpenSSL and libc pages (`946.89 MiB` at 100c, `4,733.01 MiB` at 500c). It was run unprivileged without `DefaultRoot`, with `ControlsEngine off`, `TLSOptions NoSessionReuseRequired`, and SHA-512 crypt auth.
 - Pure-FTPd was run inside a rootless 2-UID user namespace (`newuidmap` `0->1000, 1000->100000`) with `-c 600 -C 600 -Y 2`, PureDB SHA-512 crypt, and TLS session reuse enforced by default. Its privsep model forks 2 processes per session (`201` processes at 100c, `1,001` at 500c), so total `Pss` reaches `387.66 MiB` (`788.3 KiB/conn`) and summed `VmRSS` reaches `6,801.53 MiB` at 500c.
 - unFTP was run with its official release binary, Prometheus HTTP listener bound to `127.0.0.1:0`, `--ftps-session-reuse optional`, and a plaintext JSON auth file (so login does not incur Argon2id arena warmup).
 
 Honest trade-offs per server:
 
-- Pure-FTPd wins 1 GiB upload at `2,324.6 MiB/s` (`430 ms` CPU) and ships a tiny `0.19 MiB` dynamically linked C binary. It does not call per-file `fsync` on upload, and its 2-process-per-session privsep adds heavy memory cost at 500 concurrent clients (`387.66 MiB` `Pss` vs `bilby-ftpd`'s `57.12 MiB`).
-- `bilby-ftpd` leads 1 GiB download at `3,094.2 MiB/s` (`320 ms` CPU) and has the lowest steady-state incremental memory cost (`21.8 KiB/conn` `Pss` at 500c). Its uploads stage atomically with `fsync`, trading peak upload throughput (`1,649.1 MiB/s`) for durability, and its binary (`8.53 MiB`) is larger than the C daemons.
+- Pure-FTPd wins 1 GiB upload at `2,324.6 MiB/s` (`430 ms` CPU) and ships a tiny `0.19 MiB` dynamically linked C binary. It does not call per-file `fsync` on upload, and its 2-process-per-session privsep adds heavy memory cost at 500 concurrent clients (`387.66 MiB` `Pss` vs `dinkyftpd`'s `57.12 MiB`).
+- `dinkyftpd` leads 1 GiB download at `3,094.2 MiB/s` (`320 ms` CPU) and has the lowest steady-state incremental memory cost (`21.8 KiB/conn` `Pss` at 500c). Its uploads stage atomically with `fsync`, trading peak upload throughput (`1,649.1 MiB/s`) for durability, and its binary (`8.53 MiB`) is larger than the C daemons.
 - ProFTPD carries a large, mature module ecosystem for enterprise deployments and stays competitive on single-stream upload (`1,687.4 MiB/s`). Its fork-per-connection model consumes more CPU (`560` to `590 ms`) and process overhead than async Rust.
 - unFTP ships built-in cloud and enterprise auth backends (GCS, OpenDAL, LDAP, REST, PAM) and keeps steady-state concurrency memory low (`24.2 KiB/conn` at 500c). In this release (`0.19.0`), it rejects TLS 1.3-only clients (negotiating `TLSv1_2` with `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`), spawns `34` idle threads (`2.15 GiB` `VmSize`), and uses roughly 10x to 15x more CPU on 1 GiB transfers (`4,680` to `4,870 ms`).
 
 ## Reproducing These Benchmarks
 
-Build both release binaries (`bilby-bench` lives in the workspace and is omitted from `default-members` so normal builds stay lean):
+Build both release binaries (`dinkyftp-bench` lives in the workspace and is omitted from `default-members` so normal builds stay lean):
 
 ```bash
-cargo build --release -p bilby-ftpd -p bilby-bench
+cargo build --release -p dinkyftpd -p dinkyftp-bench
 ```
 
 Raise the soft open-file limit so the 500-session concurrency tier does not hit the common `1024` fd default, then run the full suite against durable disk and the metadata ceiling against `tmpfs`:
 
 ```bash
 ulimit -n 65536
-./target/release/bilby-bench --bin ./target/release/bilby-ftpd --workload all --data-dir /var/tmp --json
-./target/release/bilby-bench --bin ./target/release/bilby-ftpd --workload metadata --data-dir /dev/shm --json
+./target/release/dinkyftp-bench --bin ./target/release/dinkyftpd --workload all --data-dir /var/tmp --json
+./target/release/dinkyftp-bench --bin ./target/release/dinkyftpd --workload metadata --data-dir /dev/shm --json
 ```
 
-Supported flags for `bilby-bench`:
+Supported flags for `dinkyftp-bench`:
 
-- `--bin <path>` sets the path to the `bilby-ftpd` binary (default `target/release/bilby-ftpd`).
+- `--bin <path>` sets the path to the `dinkyftpd` binary (default `target/release/dinkyftpd`).
 - `--workload all|metadata|streaming|concurrency|defender` selects one suite or all four.
 - `--data-dir <path>` chooses the storage mount for test files (use a real disk for durable results or `/dev/shm` for `tmpfs` ceiling tests).
 - `--json` prints machine-readable JSON with raw Linux `/proc/<pid>` snapshots.
 - `--skip-openssh` omits the OpenSSH `sftp` subprocess comparison during the streaming workload.
 
-To benchmark any external Explicit FTPS server (such as ProFTPD, Pure-FTPd, unFTP, or a standalone `bilby-ftpd` instance) using the same client and process-tree `/proc/<pid>` sampling:
+To benchmark any external Explicit FTPS server (such as ProFTPD, Pure-FTPd, unFTP, or a standalone `dinkyftpd` instance) using the same client and process-tree `/proc/<pid>` sampling:
 
 ```bash
-./target/release/bilby-bench \
+./target/release/dinkyftp-bench \
   --external-ftps 127.0.0.1:2121 \
   --ca-cert /path/to/ca.pem \
   --user bench \
   --pass secret \
-  --pid "$(pgrep -n bilby-ftpd)" \
-  --label bilby-ftpd-0.1.0 \
+  --pid "$(pgrep -n dinkyftpd)" \
+  --label dinkyftpd-0.1.0 \
   --size-mib 1024 \
   --conns 100,500 \
   --json
@@ -201,7 +201,7 @@ To benchmark any external Explicit FTPS server (such as ProFTPD, Pure-FTPd, unFT
 
 External FTPS flags:
 
-- `--external-ftps <host:port>` targets an already running Explicit FTPS server instead of spawning `bilby-ftpd`.
+- `--external-ftps <host:port>` targets an already running Explicit FTPS server instead of spawning `dinkyftpd`.
 - `--ca-cert <path>` verifies the server certificate against a custom CA PEM file.
 - `--insecure` skips TLS certificate verification when a CA file is not available.
 - `--user <name>` and `--pass <secret>` supply login credentials.

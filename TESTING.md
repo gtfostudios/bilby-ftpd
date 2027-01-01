@@ -1,4 +1,4 @@
-# `bilby-ftpd` Testing Strategy
+# `dinkyftpd` Testing Strategy
 
 ## 1. Unit & Property Tests
 - Per-crate unit tests covering VFS confinement, quota accounting, ACL glob matching, Defender scoring/eviction, and wire-format codecs.

@@ -5,8 +5,8 @@
 - [[Configuration and Users|Configuration-and-Users]]
 
 ### Command Reference
-- [[bilby-ftpd]]
-- [[bilby-ftpd-migrate]]
+- [[dinkyftpd]]
+- [[dinkyftpd-migrate]]
 
 ### Protocols and Operations
 - [[SFTP and Virtual Filesystem|SFTP-and-Virtual-Filesystem]]

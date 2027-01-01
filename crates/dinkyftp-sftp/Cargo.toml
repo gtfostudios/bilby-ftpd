@@ -1,0 +1,20 @@
+[package]
+name = "dinkyftp-sftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clean-room SFTP v3 (+ OpenSSH extensions) wire codec, session engine, and async SSH2 server for dinkyftpd"
+
+[dependencies]
+dinkyftp-core = { workspace = true }
+dinkyftp-defender = { workspace = true }
+dinkyftp-net = { workspace = true, features = ["cidr", "proxy", "ratelimit"] }
+dinkyftp-vfs = { workspace = true }
+rand = { workspace = true }
+russh = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3"

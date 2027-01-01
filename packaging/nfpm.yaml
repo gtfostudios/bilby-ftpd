@@ -1,6 +1,6 @@
 # Single source of truth for Linux .deb and .rpm packages built via nfpm.
 # Render ${VAR} placeholders with envsubst before invoking `nfpm package`.
-name: "bilby-ftpd"
+name: "dinkyftpd"
 arch: "${PKG_ARCH}"
 platform: "linux"
 version: "${PKG_VERSION}"
@@ -14,38 +14,38 @@ license: "MIT OR Apache-2.0"
 
 contents:
   - src: "${PKG_BIN_PATH}"
-    dst: "/usr/bin/bilby-ftpd"
+    dst: "/usr/bin/dinkyftpd"
     file_info:
       mode: 0755
-  - src: "./packaging/linux/bilby-ftpd.service"
-    dst: "/lib/systemd/system/bilby-ftpd.service"
+  - src: "./packaging/linux/dinkyftpd.service"
+    dst: "/lib/systemd/system/dinkyftpd.service"
     file_info:
       mode: 0644
-  - src: "./deploy/bilby-ftpd.toml.example"
-    dst: "/etc/bilby-ftpd/bilby-ftpd.toml"
+  - src: "./deploy/dinkyftpd.toml.example"
+    dst: "/etc/dinkyftpd/dinkyftpd.toml"
     type: "config|noreplace"
     file_info:
       mode: 0640
       owner: "root"
-      group: "bilby-ftpd"
+      group: "dinkyftpd"
   - src: "./README.md"
-    dst: "/usr/share/doc/bilby-ftpd/README.md"
+    dst: "/usr/share/doc/dinkyftpd/README.md"
     file_info:
       mode: 0644
   - src: "./LICENSE-MIT"
-    dst: "/usr/share/doc/bilby-ftpd/LICENSE-MIT"
+    dst: "/usr/share/doc/dinkyftpd/LICENSE-MIT"
     file_info:
       mode: 0644
   - src: "./LICENSE-APACHE"
-    dst: "/usr/share/doc/bilby-ftpd/LICENSE-APACHE"
+    dst: "/usr/share/doc/dinkyftpd/LICENSE-APACHE"
     file_info:
       mode: 0644
   - src: "./CHANGELOG.md"
-    dst: "/usr/share/doc/bilby-ftpd/CHANGELOG.md"
+    dst: "/usr/share/doc/dinkyftpd/CHANGELOG.md"
     file_info:
       mode: 0644
 
-# /var/lib/bilby-ftpd is created in postinstall.sh after the bilby-ftpd user exists
+# /var/lib/dinkyftpd is created in postinstall.sh after the dinkyftpd user exists
 # so dpkg and rpm do not fail on an unknown owner during unpack.
 scripts:
   postinstall: "./packaging/linux/postinstall.sh"

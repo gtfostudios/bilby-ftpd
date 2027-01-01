@@ -1,56 +1,56 @@
 # Security, Defender, and Systemd
 
-Use this guide to review `bilby-ftpd`'s security boundaries, tune the built-in Defender auto-ban engine and bandwidth limiter, and deploy the daemon under systemd with encrypted credentials.
+Use this guide to review `dinkyftpd`'s security boundaries, tune the built-in Defender auto-ban engine and bandwidth limiter, and deploy the daemon under systemd with encrypted credentials.
 
 ## Minimal Working Setup
 
-Install the shipped systemd unit (`deploy/bilby-ftpd.service`), encrypt your admin API credentials with `systemd-creds`, and wire them in via a drop-in override:
+Install the shipped systemd unit (`deploy/dinkyftpd.service`), encrypt your admin API credentials with `systemd-creds`, and wire them in via a drop-in override:
 
 ```sh
-sudo cp deploy/bilby-ftpd.service /etc/systemd/system/bilby-ftpd.service
-sudo install -d -m 0750 /etc/bilby-ftpd /var/lib/bilby-ftpd
-sudo chown -R bilby-ftpd:bilby-ftpd /var/lib/bilby-ftpd
+sudo cp deploy/dinkyftpd.service /etc/systemd/system/dinkyftpd.service
+sudo install -d -m 0750 /etc/dinkyftpd /var/lib/dinkyftpd
+sudo chown -R dinkyftpd:dinkyftpd /var/lib/dinkyftpd
 
-printf 'BILBY_ADMIN_USER=admin\nBILBY_ADMIN_PASS=%s\nBILBY_TOKEN_SECRET=%s\n' \
+printf 'DINKYFTP_ADMIN_USER=admin\nDINKYFTP_ADMIN_PASS=%s\nDINKYFTP_TOKEN_SECRET=%s\n' \
   "$(openssl rand -base64 24)" \
   "$(openssl rand -hex 32)" | \
-  sudo systemd-creds encrypt --name=admin.env /dev/stdin /etc/credstore.encrypted/bilby-admin.env
+  sudo systemd-creds encrypt --name=admin.env /dev/stdin /etc/credstore.encrypted/dinkyftpd-admin.env
 
-sudo systemctl edit bilby-ftpd
+sudo systemctl edit dinkyftpd
 ```
 
 Add the encrypted credential directive in the drop-in editor:
 
 ```ini
 [Service]
-LoadCredentialEncrypted=admin.env:/etc/credstore.encrypted/bilby-admin.env
+LoadCredentialEncrypted=admin.env:/etc/credstore.encrypted/dinkyftpd-admin.env
 ```
 
 Enable and start the service:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable --now bilby-ftpd
-sudo systemctl status bilby-ftpd
+sudo systemctl enable --now dinkyftpd
+sudo systemctl status dinkyftpd
 ```
 
 ## Security Posture
 
-Every crate in the `bilby-ftpd` workspace enforces `#![forbid(unsafe_code)]`. Protocol parsing and cryptography run in pure Rust (`rustls`, `russh`, `bilby-sec`, `bilby-net`, `bilby-math`), eliminating C buffer overflow, use-after-free, and OpenSSL memory corruption classes.
+Every crate in the `dinkyftpd` workspace enforces `#![forbid(unsafe_code)]`. Protocol parsing and cryptography run in pure Rust (`rustls`, `russh`, `dinkyftp-sec`, `dinkyftp-net`, `dinkyftp-math`), eliminating C buffer overflow, use-after-free, and OpenSSL memory corruption classes.
 
-Virtual filesystem access confines every user to `home_dir` and explicit `virtual_folders` mounts using `bilby-sec::path` plus capability-based `cap-std::fs::Dir` (`openat2(RESOLVE_BENEATH)` on Linux). Uploads stage and commit atomically through `bilby-sec::fs` (`fsync` plus rename), and NUL or control bytes in paths are rejected.
+Virtual filesystem access confines every user to `home_dir` and explicit `virtual_folders` mounts using `dinkyftp-sec::path` plus capability-based `cap-std::fs::Dir` (`openat2(RESOLVE_BENEATH)` on Linux). Uploads stage and commit atomically through `dinkyftp-sec::fs` (`fsync` plus rename), and NUL or control bytes in paths are rejected.
 
-Path ACL matching compiles glob patterns through `bilby-math::matchers` (`compile_ascii_regex` with `glob_to_regex`) into linear-time `O(n)` NFAs, capping pattern length at 256 bytes and compiled automaton size at `64 KiB` so adversarial globs cannot cause ReDoS backtracking. During permission evaluation (`evaluate_permissions`), all matching rules union their `allow` bits and union their `deny` bits, then subtract `deny` last so deny rules always win.
+Path ACL matching compiles glob patterns through `dinkyftp-math::matchers` (`compile_ascii_regex` with `glob_to_regex`) into linear-time `O(n)` NFAs, capping pattern length at 256 bytes and compiled automaton size at `64 KiB` so adversarial globs cannot cause ReDoS backtracking. During permission evaluation (`evaluate_permissions`), all matching rules union their `allow` bits and union their `deny` bits, then subtract `deny` last so deny rules always win.
 
-Authentication compares credentials and SSH public keys in constant time (`bilby_sec::ct::ct_eq_str`). Failed checks return an opaque `AuthResult::Denied` to avoid user enumeration. Per-user CIDR filtering checks `denied_cidrs` before `allowed_cidrs` and fails closed on any malformed CIDR entry.
+Authentication compares credentials and SSH public keys in constant time (`dinkyftp_sec::ct::ct_eq_str`). Failed checks return an opaque `AuthResult::Denied` to avoid user enumeration. Per-user CIDR filtering checks `denied_cidrs` before `allowed_cidrs` and fails closed on any malformed CIDR entry.
 
-Password hashing uses salted Argon2id PHC strings (`$argon2id$...`) via `bilby-ftpd hash-password`. For migrated accounts, `verify_password` also accepts legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` hashes through constant-time verifiers. Plaintext FTP is disabled by default (`allow_plaintext_ftp = false`). FTPS uses `rustls` with `with_safe_default_protocol_versions()` (TLS 1.3 and TLS 1.2), enforces `PASV` peer-IP equality, and configures `ServerSessionMemoryCache` and `Ticketer` for TLS session resumption (`require_tls_session_resumption = true` rejects non-resumed data-channel handshakes). Active mode (`PORT`/`EPRT`) is off by default with bounce and bogon/SSRF checks (`is_safe_active_data_target`).
+Password hashing uses salted Argon2id PHC strings (`$argon2id$...`) via `dinkyftpd hash-password`. For migrated accounts, `verify_password` also accepts legacy `$apr1$`, `{SHA}`, and `sha256$<hex>` hashes through constant-time verifiers. Plaintext FTP is disabled by default (`allow_plaintext_ftp = false`). FTPS uses `rustls` with `with_safe_default_protocol_versions()` (TLS 1.3 and TLS 1.2), enforces `PASV` peer-IP equality, and configures `ServerSessionMemoryCache` and `Ticketer` for TLS session resumption (`require_tls_session_resumption = true` rejects non-resumed data-channel handshakes). Active mode (`PORT`/`EPRT`) is off by default with bounce and bogon/SSRF checks (`is_safe_active_data_target`).
 
 SFTP negotiates hybrid post-quantum key exchange (`mlkem768x25519-sha256` for OpenSSH 10+ and `sntrup761x25519-sha512@openssh.com` for OpenSSH 9.x) with `curve25519-sha256` fallback and Terrapin strict-KEX (`CVE-2023-48795`).
 
 ## Defender Adaptive Auto-Ban Engine
 
-Defender (`crates/bilby-defender/src/lib.rs`) tracks failed logins and hostile protocol events per source IP. Every lookup, violation record, and unban normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) via `bilby_net::cidr::normalize_ip` so dual-stack clients cannot bypass bans by switching address family.
+Defender (`crates/dinkyftp-defender/src/lib.rs`) tracks failed logins and hostile protocol events per source IP. Every lookup, violation record, and unban normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) via `dinkyftp_net::cidr::normalize_ip` so dual-stack clients cannot bypass bans by switching address family.
 
 Default configuration in `[defender]`:
 
@@ -93,11 +93,11 @@ curl -sf -X DELETE http://127.0.0.1:8090/api/v1/defender/hosts/203.0.113.42 -H "
 
 ## Bandwidth Limiter (GCRA)
 
-`BandwidthLimiter` in `bilby-defender` wraps `bilby_net::ratelimit::GcraLimiter::check_n` to throttle per-user byte throughput (`bytes_per_sec` sustained rate, `burst_bytes` burst allowance, and a bounded `max_tracked_users` table). User quota config keys `upload_bandwidth_kbps` and `download_bandwidth_kbps` (`0` = unlimited) define per-account limits in KiB/s and are enforced in `bilby-sftp` via `SftpBandwidthThrottle`.
+`BandwidthLimiter` in `dinkyftp-defender` wraps `dinkyftp_net::ratelimit::GcraLimiter::check_n` to throttle per-user byte throughput (`bytes_per_sec` sustained rate, `burst_bytes` burst allowance, and a bounded `max_tracked_users` table). User quota config keys `upload_bandwidth_kbps` and `download_bandwidth_kbps` (`0` = unlimited) define per-account limits in KiB/s and are enforced in `dinkyftp-sftp` via `SftpBandwidthThrottle`.
 
 ## Systemd Unit Hardening and Reloads
 
-The shipped `deploy/bilby-ftpd.service` runs as unprivileged user and group `bilby-ftpd` with `SupplementaryGroups=www-data` and `UMask=0002` so shared web roots stay group-writable when needed. It grants only `CAP_NET_BIND_SERVICE` (`CapabilityBoundingSet` and `AmbientCapabilities`) for binding privileged ports such as `21` or `22`.
+The shipped `deploy/dinkyftpd.service` runs as unprivileged user and group `dinkyftpd` with `SupplementaryGroups=www-data` and `UMask=0002` so shared web roots stay group-writable when needed. It grants only `CAP_NET_BIND_SERVICE` (`CapabilityBoundingSet` and `AmbientCapabilities`) for binding privileged ports such as `21` or `22`.
 
 Hardening directives enabled in the default unit:
 
@@ -107,7 +107,7 @@ Hardening directives enabled in the default unit:
 | `PrivateTmp` | `true` | Isolates `/tmp` and `/var/tmp` from other services. |
 | `PrivateDevices` / `DevicePolicy` | `yes` / `closed` | Restricts access to physical device nodes. |
 | `ProtectSystem` | `strict` | Mounts system trees read-only. |
-| `ReadWritePaths` | `/var/lib/bilby-ftpd` | Grants write access only to the data directory. |
+| `ReadWritePaths` | `/var/lib/dinkyftpd` | Grants write access only to the data directory. |
 | `ProtectHome` | `true` | Hides `/home`, `/root`, and `/run/user`. |
 | `ProtectKernelTunables` | `true` | Prevents writes to `/proc/sys` and sysfs tunables. |
 | `ProtectKernelModules` | `true` | Blocks kernel module loading. |
@@ -118,24 +118,24 @@ Hardening directives enabled in the default unit:
 
 File permissions to keep tight on disk:
 
-- `bilby-ftpd.toml`: `0640` (owned by `root:bilby-ftpd` or `bilby-ftpd:bilby-ftpd`).
-- `users.toml` (`users_file`): `0600` (enforced automatically by `atomic_write_file` on API saves and `bilby-ftpd migrate --out-users`).
-- `ssh_host_ed25519_key` and `tls_key.pem`: `0600` owned by `bilby-ftpd`, or passed via systemd `LoadCredential=`.
-- `bilby-ftpd.env` (if used instead of `LoadCredentialEncrypted`): `0600`.
+- `dinkyftpd.toml`: `0640` (owned by `root:dinkyftpd` or `dinkyftpd:dinkyftpd`).
+- `users.toml` (`users_file`): `0600` (enforced automatically by `atomic_write_file` on API saves and `dinkyftpd migrate --out-users`).
+- `ssh_host_ed25519_key` and `tls_key.pem`: `0600` owned by `dinkyftpd`, or passed via systemd `LoadCredential=`.
+- `dinkyftpd.env` (if used instead of `LoadCredentialEncrypted`): `0600`.
 
 Reloading users without dropping active sessions works with `SIGHUP`:
 
 ```sh
-sudo systemctl kill -s HUP bilby-ftpd
+sudo systemctl kill -s HUP dinkyftpd
 ```
 
-On `SIGHUP`, `bilby-ftpd` re-reads `--config` (including its `users_file`) and atomically swaps `UserDirectory` via `replace_users()`. If parsing fails, the running user table stays unchanged and an error is logged to stderr (`journalctl -u bilby-ftpd`). Listening sockets, TLS certificates, and Defender policy require a full restart (`systemctl restart bilby-ftpd`).
+On `SIGHUP`, `dinkyftpd` re-reads `--config` (including its `users_file`) and atomically swaps `UserDirectory` via `replace_users()`. If parsing fails, the running user table stays unchanged and an error is logged to stderr (`journalctl -u dinkyftpd`). Listening sockets, TLS certificates, and Defender policy require a full restart (`systemctl restart dinkyftpd`).
 
 ## Common Pitfalls
 
-Using `EnvironmentFile=/etc/bilby-ftpd/bilby-ftpd.env` leaves admin credentials readable by anyone with process or unit inspection privileges. Prefer `LoadCredentialEncrypted=admin.env:...` so systemd decrypts credentials only inside the service's private `$CREDENTIALS_DIRECTORY`.
+Using `EnvironmentFile=/etc/dinkyftpd/dinkyftpd.env` leaves admin credentials readable by anyone with process or unit inspection privileges. Prefer `LoadCredentialEncrypted=admin.env:...` so systemd decrypts credentials only inside the service's private `$CREDENTIALS_DIRECTORY`.
 
-If `users_file` lives under `/etc/bilby-ftpd/users.toml` while `ProtectSystem=strict` is active, API writes will fail silently unless `/etc/bilby-ftpd` is added to `ReadWritePaths=` or `users_file` is moved under `/var/lib/bilby-ftpd/users.toml`.
+If `users_file` lives under `/etc/dinkyftpd/users.toml` while `ProtectSystem=strict` is active, API writes will fail silently unless `/etc/dinkyftpd` is added to `ReadWritePaths=` or `users_file` is moved under `/var/lib/dinkyftpd/users.toml`.
 
 ## See Also
 

@@ -1,0 +1,36 @@
+# dinkyftpd Windows configuration template
+# TOML literal strings ('...') keep Windows backslashes unescaped.
+# Installed to C:\ProgramData\dinkyftpd\config\dinkyftpd.toml by setup.ps1 init.
+
+users_file = 'C:\ProgramData\dinkyftpd\config\users.toml'
+
+[sftp]
+enabled = true
+bind_addr = "0.0.0.0:2222"
+host_key_path = 'C:\ProgramData\dinkyftpd\keys\ssh_host_ed25519_key'
+max_auth_tries = 3
+idle_timeout_secs = 300
+
+[ftps]
+enabled = true
+bind_addr = "0.0.0.0:2121"
+# implicit_tls_port = 990
+allow_plaintext_ftp = false
+require_tls_session_resumption = true
+allow_active_mode = false
+passive_port_range = [50000, 50100]
+tls_cert_path = 'C:\ProgramData\dinkyftpd\certs\tls_cert.pem'
+tls_key_path = 'C:\ProgramData\dinkyftpd\keys\tls_key.pem'
+
+[defender]
+enabled = true
+ban_threshold = 5
+observation_window_secs = 900
+ban_duration_secs = 1800
+max_tracked_ips = 16384
+exempt_cidrs = ["127.0.0.1/8", "::1/128"]
+
+[api]
+enabled = true
+bind_addr = "127.0.0.1:8090"
+legacy_v2_compat = true
